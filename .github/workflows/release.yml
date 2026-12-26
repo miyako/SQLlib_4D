@@ -8,6 +8,11 @@ on:
         required: true
         default: 2.0.0
         type: string
+      replace_existing_release:
+        description: Delete an existing release and tag for this version first
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -28,7 +33,9 @@ jobs:
 
   macos:
     needs: authorize
-    runs-on: macos-latest
+    # Temporary self-hosted runner label for this repository.
+    # Restore to macos-latest after the release completes.
+    runs-on: [self-hosted, sql4d-mac]
     steps:
       - uses: actions/checkout@v4
       - name: Build universal OpenSSL
@@ -78,10 +85,24 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          SIGNING_DIR="$(mktemp -d)"
+          SIGNING_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/sql4d-signing.XXXXXX")"
           KEYCHAIN="$SIGNING_DIR/signing.keychain-db"
           CERT="$SIGNING_DIR/certificate.p12"
-          trap 'security delete-keychain "$KEYCHAIN" 2>/dev/null || true; rm -rf "$SIGNING_DIR"' EXIT
+          KEYCHAIN_LIST="$RUNNER_TEMP/sql4d-keychains.txt"
+          KEYCHAIN_PATH_FILE="$RUNNER_TEMP/sql4d-signing-path.txt"
+          printf '%s\n' "$SIGNING_DIR" > "$KEYCHAIN_PATH_FILE"
+          security list-keychains -d user > "$KEYCHAIN_LIST"
+          restore_keychains() {
+            if [ -f "$KEYCHAIN_LIST" ]; then
+              python3 -c 'import shlex, subprocess, sys; keychains = [shlex.split(line)[0] for line in open(sys.argv[1]) if line.strip()]; subprocess.run(["security", "list-keychains", "-d", "user", "-s", *keychains], check=True) if keychains else None' "$KEYCHAIN_LIST"
+            fi
+          }
+          cleanup() {
+            restore_keychains || true
+            security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+            rm -rf "$SIGNING_DIR"
+          }
+          trap cleanup EXIT
           printf '%s' "$APPLE_DEVELOPER_ID_CERTIFICATE" | base64 --decode > "$CERT"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security set-keychain-settings -lut 7200 "$KEYCHAIN"
@@ -91,7 +112,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: \
             -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
           security list-keychains -d user -s "$KEYCHAIN" \
-            $(security list-keychains -d user | tr -d '"')
+            "$HOME/Library/Keychains/login.keychain-db"
           IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | \
             sed -n 's/^[[:space:]]*[0-9]*) \([0-9A-F]\{40\}\) "Developer ID Application:.*/\1/p' | head -1)
           test -n "$IDENTITY"
@@ -108,6 +129,25 @@ jobs:
             --wait --timeout 30m
           mkdir -p dist
           tar -czf "dist/fourd-$VERSION-macos-universal.tar.gz" -C install .
+      - name: Restore keychains and remove temporary signing material
+        if: always()
+        run: |
+          set -euo pipefail
+          LIST="$RUNNER_TEMP/sql4d-keychains.txt"
+          PATHFILE="$RUNNER_TEMP/sql4d-signing-path.txt"
+          if [ -f "$LIST" ]; then
+            python3 -c 'import shlex, subprocess, sys; keychains = [shlex.split(line)[0] for line in open(sys.argv[1]) if line.strip()]; subprocess.run(["security", "list-keychains", "-d", "user", "-s", *keychains], check=True) if keychains else None' "$LIST"
+          fi
+          if [ -f "$PATHFILE" ]; then
+            D="$(cat "$PATHFILE")"
+            case "$D" in
+              "$RUNNER_TEMP"/*) ;;
+              *) echo "Refusing to remove unexpected path: $D" >&2; exit 1 ;;
+            esac
+            security delete-keychain "$D/signing.keychain-db" 2>/dev/null || true
+            rm -rf -- "$D"
+          fi
+          rm -f "$LIST" "$PATHFILE"
       - uses: actions/upload-artifact@v4
         with:
           name: fourd-macos-universal
@@ -253,8 +293,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
+          REPLACE_EXISTING: ${{ inputs.replace_existing_release }}
         run: |
           set -euo pipefail
-          gh release create "v$VERSION" release-assets/* \
+          TAG="v$VERSION"
+          if [ "$REPLACE_EXISTING" = "true" ]; then
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release delete "$TAG" --yes --cleanup-tag
+            elif git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+              git push origin ":refs/tags/$TAG"
+            fi
+          fi
+          gh release create "$TAG" release-assets/* \
             --title "lib4d_sql $VERSION" \
             --notes "Signed lib4d_sql $VERSION release. See CHANGELOG.md for details."
