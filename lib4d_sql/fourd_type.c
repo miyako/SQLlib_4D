@@ -1,137 +1,131 @@
-#include <stdio.h>
-#include <string.h>
+/*
+ * Mapping between the 4D SQL wire type names and FOURD_TYPE.
+ */
+#include "fourd_int.h"
 
-extern int Printf(const char* format,...);
-extern int Printferr(const char* format,...);
-#include "fourd.h"
 FOURD_TYPE typeFromString(const char *type)
 {
-	if(strcmp(type,"VK_BOOLEAN")==0)
-		return VK_BOOLEAN;  
-	if(strcmp(type,"VK_BYTE")==0)
-		return VK_BYTE;       
-	if(strcmp(type,"VK_WORD")==0)
-		return VK_WORD;      
-	if(strcmp(type,"VK_LONG")==0)
-		return VK_LONG;       
-	if(strcmp(type,"VK_LONG8")==0)
-		return VK_LONG8;      
-	if(strcmp(type,"VK_REAL")==0)
-		return VK_REAL;       
-	if(strcmp(type,"VK_FLOAT")==0)
-		return VK_FLOAT;      
-	if(strcmp(type,"VK_TIMESTAMP")==0)
-		return VK_TIMESTAMP;  
-	if(strcmp(type,"VK_TIME")==0)
-		return VK_TIMESTAMP;  
-	if(strcmp(type,"VK_DURATION")==0)
-		return VK_DURATION;   
-	if(strcmp(type,"VK_TEXT")==0)
-		return VK_STRING;     
-	if(strcmp(type,"VK_STRING")==0)
-		return VK_STRING;     
-	if(strcmp(type,"VK_BLOB")==0)
-		return VK_BLOB;       
-	if(strcmp(type,"VK_IMAGE")==0)
-		return VK_IMAGE;      
-	return VK_UNKNOW;
+    static const struct {
+        const char *name;
+        FOURD_TYPE type;
+    } map[] = {
+        {"VK_BOOLEAN", VK_BOOLEAN}, {"VK_BYTE", VK_BYTE},
+        {"VK_WORD", VK_WORD},       {"VK_LONG", VK_LONG},
+        {"VK_LONG8", VK_LONG8},     {"VK_REAL", VK_REAL},
+        {"VK_FLOAT", VK_FLOAT},     {"VK_TIME", VK_TIME},
+        {"VK_TIMESTAMP", VK_TIMESTAMP},
+        {"VK_DURATION", VK_DURATION},
+        {"VK_TEXT", VK_TEXT},       {"VK_STRING", VK_STRING},
+        {"VK_BLOB", VK_BLOB},       {"VK_IMAGE", VK_IMAGE},
+        {"VK_BLOB_OBJ", VK_BLOB_OBJ},
+    };
+    size_t i;
+
+    if (type == NULL)
+        return VK_UNKNOW;
+    while (*type == ' ' || *type == '\t')
+        type++;
+    for (i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        size_t length = strlen(map[i].name);
+
+        if (strncmp(type, map[i].name, length) == 0 &&
+            (type[length] == '\0' || type[length] == ' ' ||
+             type[length] == '\t'))
+            return map[i].type;
+    }
+    return VK_UNKNOW;
 }
-const char* stringFromType(FOURD_TYPE type)
+
+const char *stringFromType(FOURD_TYPE type)
 {
-	switch(type)
-	{
-	case VK_BOOLEAN:
-		return "VK_BOOLEAN";
-	case VK_BYTE:
-		return "VK_BYTE";
-	case VK_WORD:
-		return "VK_WORD";
-	case VK_LONG:
-		return "VK_LONG";
-	case VK_LONG8:
-		return "VK_LONG8";
-	case VK_REAL:
-		return "VK_REAL";
-	case VK_FLOAT:
-		return "VK_FLOAT";
-	case VK_TIMESTAMP:
-		return "VK_TIMESTAMP";
-	case VK_TIME:
-		return "VK_TIME";
-	case VK_DURATION:
-		return "VK_DURATION";
-	case VK_STRING:
-		return "VK_STRING";
-	case VK_BLOB:
-		return "VK_BLOB";
-	case VK_IMAGE:
-		return "VK_IMAGE";
-	default:
-		return "VK_UNKNOW";
-		break;
-	}
+    switch (type) {
+    case VK_BOOLEAN:
+        return "VK_BOOLEAN";
+    case VK_BYTE:
+        return "VK_BYTE";
+    case VK_WORD:
+        return "VK_WORD";
+    case VK_LONG:
+        return "VK_LONG";
+    case VK_LONG8:
+        return "VK_LONG8";
+    case VK_REAL:
+        return "VK_REAL";
+    case VK_FLOAT:
+        return "VK_FLOAT";
+    case VK_TIME:
+        return "VK_TIME";
+    case VK_TIMESTAMP:
+        return "VK_TIMESTAMP";
+    case VK_DURATION:
+        return "VK_DURATION";
+    case VK_TEXT:
+        return "VK_TEXT";
+    case VK_STRING:
+        return "VK_STRING";
+    case VK_BLOB:
+        return "VK_BLOB";
+    case VK_IMAGE:
+        return "VK_IMAGE";
+    case VK_BLOB_OBJ:
+        return "VK_BLOB_OBJ";
+    default:
+        return "VK_UNKNOW";
+    }
 }
-/******************************************************************/
-/* vk_sizeof                                                      */
-/******************************************************************/
-/* return sizeof type or -1 if varying length or 0 if unknow type */
-/******************************************************************/
+
+/*
+ * Return the fixed part of a type's encoding, -1 for a varying length type,
+ * or 0 for an unknown type.
+ */
 int vk_sizeof(FOURD_TYPE type)
 {
-	switch(type)
-	{
-	case VK_BOOLEAN:
-	case VK_BYTE:
-	case VK_WORD:
-		return 2;
-		break;
-	case VK_LONG:
-		return 4;
-		break;
-	case VK_LONG8:
-	case VK_REAL:
-	case VK_DURATION:
-		return 8;
-		break;
-	case VK_FLOAT:
-		//Varying length
-		return -1;
-		break;
-	case VK_TIME:
-	case VK_TIMESTAMP:	
-		return 8;
-		break;
-	case VK_TEXT:
-	case VK_STRING:
-	case VK_BLOB:
-	case VK_IMAGE:
-		//Varying length
-		return -1;
-		break;
-	}
-	//error type not found
-	Printf("Error: Unknow type in vk_sizeof function\n");
-	return 0;
+    switch (type) {
+    case VK_BOOLEAN:
+    case VK_BYTE:
+    case VK_WORD:
+        return 2;
+    case VK_LONG:
+        return 4;
+    case VK_LONG8:
+    case VK_REAL:
+    case VK_DURATION:
+    case VK_TIME:
+    case VK_TIMESTAMP:
+        return 8;
+    case VK_FLOAT:
+    case VK_TEXT:
+    case VK_STRING:
+    case VK_BLOB:
+    case VK_IMAGE:
+    case VK_BLOB_OBJ:
+        return -1;
+    default:
+        return 0;
+    }
 }
 
 FOURD_RESULT_TYPE resultTypeFromString(const char *type)
 {
-	if(strcmp(type,"Update-Count")==0)
-		return UPDATE_COUNT; 
-	if(strcmp(type,"Result-Set")==0)
-		return RESULT_SET; 
-	return UNKNOW;
+    if (type == NULL)
+        return UNKNOW;
+    while (*type == ' ' || *type == '\t')
+        type++;
+    if (strncmp(type, "Update-Count", 12) == 0)
+        return UPDATE_COUNT;
+    if (strncmp(type, "Result-Set", 10) == 0)
+        return RESULT_SET;
+    return UNKNOW;
 }
-const char* stringFromResultType(FOURD_RESULT_TYPE type)
+
+const char *stringFromResultType(FOURD_RESULT_TYPE type)
 {
-	switch(type)
-	{
-	case UPDATE_COUNT:
-		return "Update-Count";
-		break;
-	case RESULT_SET:
-		return "Result-Set";
-		break;
-	}
-	return "Unknow";
+    switch (type) {
+    case UPDATE_COUNT:
+        return "Update-Count";
+    case RESULT_SET:
+        return "Result-Set";
+    default:
+        return "Unknow";
+    }
 }

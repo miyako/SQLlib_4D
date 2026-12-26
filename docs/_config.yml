@@ -1,0 +1,7 @@
+title: lib4d_sql
+description: A modern C client for the 4D SQL server wire protocol
+theme: jekyll-theme-cayman
+markdown: kramdown
+baseurl: /SQLlib_4D
+url: https://miyako.github.io
+show_downloads: false

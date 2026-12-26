@@ -1,0 +1,255 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release (without a leading v)
+        required: true
+        default: 2.0.0
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a dispatch on main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "Releases must be dispatched from refs/heads/main" >&2
+          exit 1
+
+  macos:
+    needs: authorize
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build universal OpenSSL
+        run: |
+          set -euo pipefail
+          VERSION=3.5.10
+          ROOT="$PWD"
+          curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-$VERSION/openssl-$VERSION.tar.gz" -o openssl.tar.gz
+          tar xzf openssl.tar.gz
+          for ARCH in arm64 x86_64; do
+            BUILD="$ROOT/openssl-build-$ARCH"
+            PREFIX="$ROOT/openssl-$ARCH"
+            mkdir -p "$BUILD"
+            cd "$BUILD"
+            "../openssl-$VERSION/Configure" "darwin64-$ARCH-cc" \
+              no-shared no-tests no-apps no-docs no-zlib --prefix="$PREFIX"
+            make -j"$(sysctl -n hw.ncpu)"
+            make install_sw
+            cd "$ROOT"
+          done
+          mkdir -p openssl-universal/lib openssl-universal/include
+          lipo -create openssl-arm64/lib/libcrypto.a openssl-x86_64/lib/libcrypto.a \
+            -output openssl-universal/lib/libcrypto.a
+          lipo -create openssl-arm64/lib/libssl.a openssl-x86_64/lib/libssl.a \
+            -output openssl-universal/lib/libssl.a
+          cp -R openssl-arm64/include/openssl openssl-universal/include/
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DOPENSSL_USE_STATIC_LIBS=ON \
+            -DOPENSSL_ROOT_DIR="$PWD/openssl-universal" \
+            -DCMAKE_INSTALL_PREFIX="$PWD/install"
+      - name: Build and test
+        run: |
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+          cmake --install build
+      - name: Sign and notarize
+        env:
+          APPLE_DEVELOPER_ID_CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE }}
+          APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          NOTARYTOOL_APPLE_ID: ${{ secrets.NOTARYTOOL_APPLE_ID }}
+          NOTARYTOOL_TEAM_ID: ${{ secrets.NOTARYTOOL_TEAM_ID }}
+          NOTARYTOOL_PASSWORD: ${{ secrets.NOTARYTOOL_PASSWORD }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          SIGNING_DIR="$(mktemp -d)"
+          KEYCHAIN="$SIGNING_DIR/signing.keychain-db"
+          CERT="$SIGNING_DIR/certificate.p12"
+          trap 'security delete-keychain "$KEYCHAIN" 2>/dev/null || true; rm -rf "$SIGNING_DIR"' EXIT
+          printf '%s' "$APPLE_DEVELOPER_ID_CERTIFICATE" | base64 --decode > "$CERT"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 7200 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT" -P "$APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD" \
+            -t cert -f pkcs12 -k "$KEYCHAIN" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | \
+            sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
+          test -n "$IDENTITY"
+          for DYLIB in $(find install -name 'libfourd*.dylib' -type f); do
+            codesign --force --timestamp --options runtime --keychain "$KEYCHAIN" \
+              --sign "$IDENTITY" "$DYLIB"
+            codesign --verify --strict --verbose=2 "$DYLIB"
+          done
+          ditto -c -k --keepParent install notarize.zip
+          xcrun notarytool submit notarize.zip \
+            --apple-id "$NOTARYTOOL_APPLE_ID" \
+            --team-id "$NOTARYTOOL_TEAM_ID" \
+            --password "$NOTARYTOOL_PASSWORD" \
+            --wait --timeout 30m
+          mkdir -p dist
+          tar -czf "dist/fourd-$VERSION-macos-universal.tar.gz" -C install .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fourd-macos-universal
+          path: dist/fourd-*-macos-universal.tar.gz
+          if-no-files-found: error
+
+  linux:
+    needs: authorize
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev
+      - name: Configure, build and test
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/install"
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+          cmake --install build
+      - name: Package
+        run: |
+          mkdir -p dist
+          tar -czf "dist/fourd-${{ inputs.version }}-linux-${{ matrix.arch }}.tar.gz" -C install .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fourd-linux-${{ matrix.arch }}
+          path: dist/fourd-*-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  windows-package:
+    needs: authorize
+    runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+      artifact-digest: ${{ steps.unsigned.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSL
+        run: choco install openssl --no-progress -y
+      - name: Configure, build and test
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_PREFIX_PATH="C:/Program Files/OpenSSL-Win64" `
+            -DOPENSSL_ROOT_DIR="C:/Program Files/OpenSSL-Win64" `
+            -DCMAKE_INSTALL_PREFIX="$PWD/install"
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure
+          cmake --install build --config Release
+          $openssl = "C:/Program Files/OpenSSL-Win64"
+          Get-ChildItem "$openssl/bin/libssl-*.dll", "$openssl/bin/libcrypto-*.dll" |
+            Copy-Item -Destination install/bin
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = "${{ inputs.version }}"
+          $zip = "dist/fourd-$version-windows-x64.zip"
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Compress-Archive -Path install/* -DestinationPath $zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fourd-windows-x64
+          path: dist/fourd-*-windows-x64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        id: unsigned
+        with:
+          name: fourd-windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: install/bin/fourd.dll
+          if-no-files-found: error
+          retention-days: 2
+
+  sign-windows:
+    needs: windows-package
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: miyako/4d-windows-signing/.github/workflows/sign-windows.yml@64b109de5473650452815bffe045dc2006abfaf4
+    with:
+      unsigned-artifact-id: ${{ needs.windows-package.outputs.artifact-id }}
+      unsigned-artifact-digest: ${{ needs.windows-package.outputs.artifact-digest }}
+
+  assemble:
+    needs: [macos, linux, windows-package, sign-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fourd-macos-universal
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: fourd-linux-x64
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: fourd-linux-arm64
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: fourd-windows-x64
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.sign-windows.outputs.signed-artifact-id }}
+          path: signed-windows
+      - name: Replace Windows DLL with the signed copy
+        run: |
+          set -euo pipefail
+          ZIP=$(find release-assets -maxdepth 1 -name 'fourd-*-windows-x64.zip' -print -quit)
+          test -n "$ZIP"
+          mkdir -p windows-package
+          unzip -q "$ZIP" -d windows-package
+          test -f signed-windows/fourd.dll
+          cp signed-windows/fourd.dll windows-package/bin/fourd.dll
+          rm "$ZIP"
+          (cd windows-package && zip -qr "../$ZIP" .)
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          find . -maxdepth 1 -type f -name 'fourd-*' -print0 |
+            sort -z | xargs -0 sha256sum > SHA256SUMS
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "v$VERSION" release-assets/* \
+            --title "lib4d_sql $VERSION" \
+            --notes "Signed lib4d_sql $VERSION release. See CHANGELOG.md for details."

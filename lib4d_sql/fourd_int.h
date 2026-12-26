@@ -1,68 +1,143 @@
-#ifndef __FOURD_INT__
-#define __FOURD_INT__ 1
-#include <stdlib.h>
+/*
+ * Internal declarations for lib4d_sql.  This header is not installed.
+ */
+#ifndef FOURD_INT_H
+#define FOURD_INT_H
+
+#include "fourd.h"
+
+#include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-int Printf(const char* format,...);
-int Printferr(const char* format,...);
+/* ------------------------------------------------------------------ */
+/* Growable byte/string buffer                                        */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} FOURD_BUF;
 
-/*******************/
-/* communication.c */
-/*******************/
-int socket_connect(FOURD *cnx,const char *host,unsigned int port);
-void socket_disconnect(FOURD *cnx);
-int socket_send(FOURD *cnx,const char*msg);
-int socket_send_data(FOURD *cnx,const char*msg,int len);
-//int socket_receiv(FOURD *cnx);
-int socket_receiv_header(FOURD *cnx,FOURD_RESULT *state);
-int socket_receiv_data(FOURD *cnx,FOURD_RESULT *state);
-int socket_receiv_update_count(FOURD *cnx,FOURD_RESULT *state);
-int set_sock_blocking(int socketd, int block);
-int socket_connect_timeout(FOURD *cnx,const char *host,unsigned int port,unsigned int timeout);
-/*******************/
-/* fourd_interne.c */
-/*******************/
-//return 0 for OK et -1 for no readable header and error_code
-int login(FOURD *cnx,unsigned short int id_cnx,const char *user,const char*pwd,const char*image_type);
-int logout(FOURD *cnx,unsigned short int id_cmd);
-int quit(FOURD *cnx,unsigned short int id_cmd);
-//return 0 for OK et -1 for no readable header and error_code
-int _query(FOURD *cnx,unsigned short int id_cmd,const char *request,FOURD_RESULT *result);
-int __fetch_result(FOURD *cnx,unsigned short int id_cmd,int statement_id,int command_index,unsigned int first_row,unsigned int last_row,FOURD_RESULT *result);
-int _fetch_result(FOURD_RESULT *res,unsigned short int id_cmd);
-int get(const char* msg,const char* section,char *valeur,int max_length);
-//FOURD_LONG8 get_status(FOURD* cnx);
-//int traite_header_reponse(FOURD* cnx);
-int traite_header_response(FOURD_RESULT* cnx);
-FOURD_LONG8 _get_status(const char *header,int *status,FOURD_LONG8 *error_code,char *error_string);
-int receiv_check(FOURD *cnx,FOURD_RESULT *state);
-void _free_data_result(FOURD_RESULT *res);
-//clear connection attribut
-void _clear_atrr_cnx(FOURD *cnx);
-int close_statement(FOURD_RESULT *res,unsigned short int id_cmd);
+void fourd_buf_init(FOURD_BUF *buf);
+void fourd_buf_free(FOURD_BUF *buf);
+void fourd_buf_reset(FOURD_BUF *buf);
+int fourd_buf_append(FOURD_BUF *buf, const void *data, size_t len);
+int fourd_buf_append_str(FOURD_BUF *buf, const char *text);
+int fourd_buf_append_char(FOURD_BUF *buf, char c);
+int fourd_buf_appendf(FOURD_BUF *buf, const char *format, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
 
-int _query_param(FOURD *cnx,unsigned short int id_cmd, const char *request,unsigned int nbParam, const FOURD_ELEMENT *param,FOURD_RESULT *result); 
+/* Returns a NUL-terminated string or NULL.  Caller frees. */
+char *fourd_buf_detach_string(FOURD_BUF *buf);
 
-/*********************/
-/* Memory Allocation */
-/*********************/
-void *_copy(FOURD_TYPE type,void *org);
-char *_serialize(char *data,int *size, FOURD_TYPE type, void *pObj);
-void Free(void *p);
-void FreeFloat(FOURD_FLOAT *p);
-void FreeString(FOURD_STRING *p);
-void FreeBlob(FOURD_BLOB *p);
-void PrintData(const void *data,unsigned int size);
+/* ------------------------------------------------------------------ */
+/* Connection state                                                   */
+/* ------------------------------------------------------------------ */
+#define FOURD_RX_BUFFER_SIZE 65536
+
+typedef struct FOURD_INTERNAL {
+    char *host;
+    char *tls_hostname;
+    unsigned int port;
+    FOURD_OPTIONS options;
+    char protocol_version[64];
+
+    unsigned char *rx;
+    size_t rx_len;
+    size_t rx_pos;
+
+    void *tls; /* SSL* */
+    void *tls_ctx; /* SSL_CTX* */
+
+    int last_socket_error;
+
+    unsigned int command_id;
+} FOURD_INTERNAL;
+
+FOURD_INTERNAL *fourd_internal(FOURD *cnx);
+const char *fourd_protocol_version(FOURD *cnx);
+unsigned int fourd_next_command_id(FOURD *cnx);
+
+/* ------------------------------------------------------------------ */
+/* Errors                                                             */
+/* ------------------------------------------------------------------ */
+void fourd_set_error(FOURD *cnx, FOURD_LONG8 code, const char *message);
+void fourd_set_errorf(FOURD *cnx, FOURD_LONG8 code, const char *format, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 3, 4)))
+#endif
+    ;
+void fourd_result_set_error(FOURD_RESULT *res, FOURD_LONG8 code,
+                            const char *message);
+void fourd_result_set_errorf(FOURD_RESULT *res, FOURD_LONG8 code,
+                             const char *format, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 3, 4)))
+#endif
+    ;
+
+/* ------------------------------------------------------------------ */
+/* communication.c                                                    */
+/* ------------------------------------------------------------------ */
+int fourd_socket_connect(FOURD *cnx, const char *host, unsigned int port,
+                         unsigned int timeout_ms);
+void fourd_socket_disconnect(FOURD *cnx);
+int fourd_tls_start(FOURD *cnx, FOURD_TLS_MODE mode);
+void fourd_tls_stop(FOURD *cnx);
+int fourd_io_write(FOURD *cnx, const void *data, size_t len);
+int fourd_io_read_exact(FOURD *cnx, void *data, size_t len);
+int fourd_io_read_line(FOURD *cnx, FOURD_BUF *line);
+
+/* ------------------------------------------------------------------ */
+/* fourd_interne.c                                                    */
+/* ------------------------------------------------------------------ */
+int fourd_protocol_login(FOURD *cnx, const char *user, const char *password,
+                         const char *image_type);
+int fourd_protocol_logout(FOURD *cnx);
+int fourd_protocol_query(FOURD *cnx, const char *query, unsigned int nbParam,
+                         const FOURD_ELEMENT *param, FOURD_RESULT *result);
+int fourd_protocol_fetch(FOURD *cnx, FOURD_RESULT *result, unsigned int first,
+                         unsigned int last);
+int fourd_protocol_close_statement(FOURD *cnx, int statement_id);
+
+/* Read and validate a response header.  Fills result->row_type when the
+ * response describes columns; keeps the existing columns for FETCH. */
+int fourd_protocol_read_header(FOURD *cnx, FOURD_RESULT *result);
+
+int fourd_get_header(const char *headers, const char *name, char *value,
+                     size_t value_size);
+
+/* ------------------------------------------------------------------ */
+/* Result memory management                                           */
+/* ------------------------------------------------------------------ */
+void fourd_result_clear_data(FOURD_RESULT *res);
+void fourd_result_clear_columns(FOURD_RESULT *res);
+void *fourd_copy_value(FOURD_TYPE type, const void *value);
+void fourd_free_value(FOURD_TYPE type, void *value);
+int fourd_serialize_value(FOURD_BUF *buf, FOURD_TYPE type, const void *value);
+
+/* ------------------------------------------------------------------ */
+/* Portability helpers (utils.c)                                      */
+/* ------------------------------------------------------------------ */
+char *strstrip(char *s);
+int fourd_ascii_casecmp(const char *a, const char *b);
+int fourd_utf16le_to_utf8(const unsigned char *src, size_t units, char **out,
+                          int *out_len);
+int fourd_utf8_to_utf16le(const unsigned char *src, size_t len,
+                          unsigned char **out, int *units);
+void fourd_sleep_ms(unsigned int milliseconds);
+
 #ifndef WIN32
-	void ZeroMemory (void *s, size_t n);
-#define WSAGetLastError() errno
-#define strtok_s(a,b,c) strtok(a,b)
-#define strcpy_s(s,size,cs) strncpy(s,cs,size)
-#define strncpy_s(s,ms,cs,size) strncpy(s,cs,size)
-	int sprintf_s(char *buff,int size,const char* format,...);
-	int _snprintf_s(char *buff, int size, int count, const char *format,...);
+void ZeroMemory(void *s, size_t n);
+int sprintf_s(char *buff, int size, const char *format, ...);
+int _snprintf_s(char *buff, int size, int count, const char *format, ...);
+int _snprintf(char *buff, int size, const char *format, ...);
 #endif
 
-
-#endif
+#endif /* FOURD_INT_H */

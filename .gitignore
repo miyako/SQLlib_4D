@@ -1,1 +1,17 @@
 .DS_Store
+build/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.dSYM/
+.tmp-*
+server.pid
+Cargo.lock

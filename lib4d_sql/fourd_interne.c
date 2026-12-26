@@ -1,797 +1,1474 @@
-#include "fourd.h"
+/*
+ * 4D SQL wire protocol implementation.
+ *
+ * The server expects a text command header followed by an optional binary
+ * parameter block.  Every reply has a text header followed by a binary row
+ * block.  All binary integers are little-endian.
+ */
 #include "fourd_int.h"
 #include "base64.h"
-#include "utils.h"
-#include <stdarg.h>
-#define __STATEMENT_BASE64__ 1
-#define __LOGIN_BASE64__ 1
-int Printf(const char* format,...)
-{
-#if VERBOSE
-	va_list ap;
-	va_start(ap,format);
-	vprintf(format,ap);
-	
-	return 0;
-#else
-	return 0;
-#endif
-}
-int Printferr(const char* format,...)
-{
-#if VERBOSE
-	va_list ap;
-	va_start(ap,format);
-	vfprintf(stderr,format,ap);
-	
-	return 0;
-#else
-	return 0;
-#endif
-}
-#ifndef WIN32
-void ZeroMemory (void *s, size_t n)
-{
-	bzero(s,n);
-}
-int sprintf_s(char *buff,int size,const char* format,...)
-{
-	va_list ap;
-	va_start(ap,format);
-	vsnprintf(buff,size,format,ap);
-}
-int _snprintf_s(char *buff, int size, int count, const char *format,...)
-{
-	va_list ap;
-	va_start(ap,format);
-	vsnprintf(buff,((size>count)?count:size),format,ap);
-}
-int _snprintf(char *buff, int size, const char *format,...)
-{
-	va_list ap;
-	va_start(ap,format);
-	vsnprintf(buff,size,format,ap);
-}
-#endif
-int login(FOURD *cnx,unsigned short int id_cnx,const char *user,const char*pwd,const char*image_type)
-{
-	char msg[2048];
-	FOURD_RESULT state;
-	char *user_b64=NULL,*pwd_b64=NULL;
-	int len;
-	_clear_atrr_cnx(cnx);
-#if __LOGIN_BASE64__
-	user_b64=base64_encode(user,strlen(user),&len);
-	pwd_b64=base64_encode(pwd,strlen(pwd),&len);
-	sprintf_s(msg,2048,"%03d LOGIN \r\nUSER-NAME-BASE64:%s\r\nUSER-PASSWORD-BASE64:%s\r\nPREFERRED-IMAGE-TYPES:%s\r\nREPLY-WITH-BASE64-TEXT:Y\r\nPROTOCOL-VERSION:0.1a\r\n\r\n",id_cnx,user_b64,pwd_b64,image_type);
-	free(user_b64);
-	free(pwd_b64);
-#else
-	sprintf_s(msg,2048,"%03d LOGIN \r\nUSER-NAME:%s\r\nUSER-PASSWORD:%s\r\nPREFERRED-IMAGE-TYPES:%s\r\nREPLY-WITH-BASE64-TEXT:Y\r\nPROTOCOL-VERSION:0.1a\r\n\r\n",id_cnx,user,pwd,image_type);
-#endif
-	socket_send(cnx,msg);
-	if(receiv_check(cnx,&state)!=0)
-		return 1;
-		
-	return 0;
-}
-//return 0 if ok 1 if error
-int _query(FOURD *cnx,unsigned short int id_cmd,const char *request,FOURD_RESULT *result)
-{
-	char msg[MAX_HEADER_SIZE];
-	FOURD_RESULT *res;
-	char *request_b64;
-	int len;
-	Printf("---Debut de _query\n");
-	_clear_atrr_cnx(cnx);
 
-	if(result!=NULL)
-		res=result;
-	else
-		res=calloc(1,sizeof(FOURD_RESULT));
-#if __STATEMENT_BASE64__
-	request_b64=base64_encode(request,strlen(request),&len);
-	sprintf_s(msg,2048,"%03d EXECUTE-STATEMENT\r\nSTATEMENT-BASE64:%s\r\nOutput-Mode:%s\r\n\r\n",id_cmd,request_b64,"release");
-	Free(request_b64);
-#else
-	sprintf_s(msg,2048,"%03d EXECUTE-STATEMENT\r\nSTATEMENT:%s\r\nOutput-Mode:%s\r\n\r\n",id_cmd,request,"release");
-#endif
-	cnx->updated_row=-1;
-	socket_send(cnx,msg);
-	if(receiv_check(cnx,res)!=0) {
-		return 1;
-	}
-	switch(res->resultType)	{
-	case UPDATE_COUNT:
-		//get Update-count: Nb row updated
-		cnx->updated_row=-1;
-		socket_receiv_update_count(cnx,res);		
-		_free_data_result(res);
-		break;
-	case RESULT_SET:
-		//get data
-		socket_receiv_data(cnx,res);
-		cnx->updated_row=-1;
-		if(result==NULL) {
-			_free_data_result(res);
-		}
-		break;
-	default:
-		Printferr("Error: Result-Type not supported in query");
-	}
-	//if(traite_header_reponse(cnx)!=0)
-	//	return 1;
-	if(result==NULL) {
-		Free(res);
-	}
-	Printf("---Fin de _query\n");
-	return 0;
-}
-int _query_param(FOURD *cnx,unsigned short int id_cmd, const char *request,unsigned int nbParam, const FOURD_ELEMENT *param,FOURD_RESULT *result)
+#include <limits.h>
+
+#define FOURD_MAX_CELL (256u * 1024u * 1024u)
+#define FOURD_MAX_COLUMNS 100000u
+
+/* ------------------------------------------------------------------ */
+/* Internal state and command ids                                     */
+/* ------------------------------------------------------------------ */
+FOURD_INTERNAL *fourd_internal(FOURD *cnx)
 {
-	char msg[MAX_HEADER_SIZE];
-	FOURD_RESULT *res;
-	char *request_b64;
-	int len;
-	char sParam[MAX_HEADER_SIZE];
-	unsigned int i=0;
-	char *data=NULL;
-	unsigned int data_len=0;
-	unsigned int size=0;
-	Printf("---Debut de _query_param\n");
-	if(nbParam<=0)
-		return _query(cnx,id_cmd,request,result);
-	_clear_atrr_cnx(cnx);
-
-	if(result!=NULL)
-		res=result;
-	else
-		res=calloc(1,sizeof(FOURD_RESULT));
-	
-
-	/* construct param list */
-	sprintf_s(sParam,MAX_HEADER_SIZE-1,"");
-	for(i=0;i<nbParam;i++) {
-		sprintf_s(sParam+strlen(sParam),MAX_HEADER_SIZE-1-strlen(sParam)," %s",stringFromType(param[i].type));
-	}
-	/* construct data */
-	for(i=0;i<nbParam;i++) {
-		if(param[i].null==0) {
-			data=realloc(data,++size);
-			memset(data+(size-1),'1',1);
-			data=_serialize(data,&size,param[i].type,param[i].pValue);
-		} else {
-			Printf("Serialize a null value\n");
-			data=realloc(data,++size);
-			memset(data+(size-1),'0',1);
-		}
-	}
-	data_len=size;
-	/* construct Header */
-#if __STATEMENT_BASE64__
-	request_b64=base64_encode(request,strlen(request),&len);
-	sprintf_s(msg,2048,"%03d EXECUTE-STATEMENT\r\nSTATEMENT-BASE64:%s\r\nOutput-Mode:%s\r\nPARAMETER-TYPES:%s\r\n\r\n",id_cmd,request_b64,"release",sParam);
-	free(request_b64);
-#else
-	sprintf_s(msg,MAX_HEADER_SIZE-1,"%03d EXECUTE-STATEMENT\r\nSTATEMENT:%s\r\nOutput-Mode:%s\r\nPARAMETER-TYPES:%s\r\n\r\n",id_cmd,request,"release",sParam);
-#endif
-	
-
-	socket_send(cnx,msg);
-	socket_send_data(cnx,data,data_len);
-	if(receiv_check(cnx,res)!=0)
-		return 1;
-
-	switch(res->resultType)	{
-	case UPDATE_COUNT:
-		//get Update-count: Nb row updated
-		socket_receiv_update_count(cnx,res);		
-		_free_data_result(res);
-		break;
-	case RESULT_SET:
-		//get data
-		socket_receiv_data(cnx,res);
-		cnx->updated_row=-1;
-		if(result==NULL) {
-			_free_data_result(res);
-		}
-		break;
-	default:
-		Printferr("Error: Result-Type not supported in query");
-	}
-	//if(traite_header_reponse(cnx)!=0)
-	//	return 1;
-	if(result==NULL)
-		Free(res);
-	return 0;
-}
-/* low level commande 
-   command_index and statement_id is identify by result of execute statement commande */
-int __fetch_result(FOURD *cnx,unsigned short int id_cmd,int statement_id,int command_index,unsigned int first_row,unsigned int last_row,FOURD_RESULT *result)
-{
-	char msg[2048];
-	
-	
-	_clear_atrr_cnx(cnx);
-
-	if(result==NULL) {
-		return 0;
-	}
-	sprintf_s(msg,2048,"%03d FETCH-RESULT\r\nSTATEMENT-ID:%d\r\nCOMMAND-INDEX:%03d\r\nFIRST-ROW-INDEX:%d\r\nLAST-ROW-INDEX:%d\r\nOutput-Mode:%s\r\n\r\n",id_cmd,statement_id,command_index,first_row,last_row,"release");
-	socket_send(cnx,msg);
-	if(receiv_check(cnx,result)!=0)
-		return 1;
-	socket_receiv_data(cnx,result);
-
-	return 0;
-}
-/*get next row set in result_set*/
-int _fetch_result(FOURD_RESULT *res,unsigned short int id_cmd)
-{
-	FOURD *cnx=res->cnx;
-	FOURD_RESULT *nRes=NULL;
-	void *last_data=NULL;
-	int id_statement=res->id_statement;
-	unsigned int first_row=res->first_row+res->row_count_sent;
-	unsigned int last_row=res->first_row+res->row_count_sent+99;
-	if(last_row>=res->row_count) {
-		last_row=res->row_count-1;
-	}
-
-	nRes=calloc(1,sizeof(FOURD_RESULT));
-	_clear_atrr_cnx(cnx);
-	/*set paramature unsed in socket_receiv */
-	nRes->first_row=first_row;
-	nRes->row_count_sent=last_row-first_row+1;
-	nRes->cnx=res->cnx;
-	nRes->row_type=res->row_type;
-	/*get new Result set in new FOURD_RESULT*/
-	if(__fetch_result(cnx,123,res->id_statement,0,first_row,last_row,nRes)){
-		return 1;
-	}
-	/*switch data between res and nRes FOURD_RESULT*/
-	last_data=res->elmt;
-	res->elmt=nRes->elmt;
-	nRes->elmt=last_data;	/*important for free memory after */
-	res->first_row=first_row;
-	res->row_count_sent=last_row-first_row+1;
-	res->error_code=nRes->error_code;
-	last_data=res->error_string;
-	sprintf_s(res->error_string,sizeof(res->error_string),"%s",nRes->error_string);
-	res->status=nRes->status;
-	
-
-	/*free memory */
-	_free_data_result(nRes);
-	Free(nRes);
-	
-	return 0;
-
-}
-int close_statement(FOURD_RESULT *res,unsigned short int id_cmd)
-{
-	char msg[2048];	
-	FOURD *cnx=NULL;
-	FOURD_RESULT state;
-
-	if(res==NULL)
-		return 0;
-	cnx=res->cnx;
-	_clear_atrr_cnx(cnx);
-	sprintf_s(msg,2048,"%03d CLOSE-STATEMENT\r\nSTATEMENT-ID:%d\r\n\r\n",id_cmd,res->id_statement);
-	socket_send(cnx,msg);
-	if(receiv_check(cnx,&state)!=0) {
-		return 1;
-	}
-	return 0;
-}
-//return 0 if ok 1 if error
-int logout(FOURD *cnx,unsigned short int id_cmd)
-{
-	char msg[2048];
-	FOURD_RESULT state;
-	_clear_atrr_cnx(cnx);
-	sprintf_s(msg,2048,"%03d LOGOUT\r\n\r\n",id_cmd);
-	socket_send(cnx,msg);
-	if(receiv_check(cnx,&state)!=0) {
-		return 1;
-	}
-	return 0;
-}
-int quit(FOURD *cnx,unsigned short int id_cmd)
-{
-	char msg[2048];
-	FOURD_RESULT state;
-	_clear_atrr_cnx(cnx);
-	sprintf_s(msg,2048,"%03d QUIT\r\n\r\n",id_cmd);
-	socket_send(cnx,msg);
-	if(receiv_check(cnx,&state)!=0) {
-		return 1;
-	}
-	return 0;
-}
-int get(const char* msg,const char* section,char *valeur,int max_length)
-{
-	char *loc=NULL;
-	char *fin=NULL;
-	loc=strstr(msg,section);
-	if(loc==NULL) {		
-		//printf("SECTION NON TROUVEE\n");
-		return -1;
-	}
-	loc+=strlen(section);
-	loc=strstr(loc,":");
-	if(loc==NULL) {
-		//printf("PAS DE : APRES LA SECTION\n");
-		return -1;
-	}
-	loc++;
-	fin=strstr(loc,"\n");
-	if(fin==NULL) {
-		//printf("PAS DE FIN DE LIGNE\n");
-		return -1;
-	}
-	if(*(fin-1)=='\r') {
-		//Printf("IL Y A CRLF\n");
-		#ifdef WIN32
-			fin--;
-		#endif
-	}
-	
-	_snprintf_s(valeur,max_length,fin-loc,"%s",loc);
-	valeur[fin-loc]=0;
-	//printf("La section %s contient '%s'\n",section,valeur);
-	if(strstr(section,"-Base64")!=NULL) {
-		//decode la valeur
-		char *valeur_decode=NULL;
-		int len_dec=0;
-		valeur_decode=base64_decode(valeur,strlen(valeur),&len_dec);
-		valeur_decode[len_dec]=0;
-		strncpy_s(valeur,max_length,valeur_decode,(size_t)len_dec);
-		valeur[len_dec]=0;
-		free(valeur_decode);
-	}
-	return 0;
-}
-FOURD_LONG8 _get_status(const char *header,int *status, FOURD_LONG8 *error_code,char *error_string)
-{
-	char *loc=NULL,*fin=NULL,sStatus[50];
-	*status=FOURD_ERROR;
-	loc=strstr(header," ");
-	if(loc==NULL) {
-		return -1;
-	}
-	loc++;
-	fin=strstr(loc,"\n");
-	if(fin==NULL) {
-		return -1;
-	}
-	if(*(fin-1)=='\r') {
-		#ifdef WIN32
-		fin--;
-		#endif
-	}
-	_snprintf_s(sStatus,50,fin-loc,"%s",loc);
-	status[fin-loc]=0;
-	if(strcmp(sStatus,"OK")==0) {
-		//it's ok
-		*error_code=0;
-		error_string[0]=0;
-		*status=FOURD_OK;
-		return 0;
-	}
-	else {
-		//there is an error
-		*status=FOURD_ERROR;
-		{
-			char error[50];
-			get(header,"Error-Code",error,50);
-			*error_code=atoi(error);
-		}
-		get(header,"Error-Description",error_string,ERROR_STRING_LENGTH);
-		return *error_code;
-	}
-	return -1;
+    return cnx == NULL ? NULL : (FOURD_INTERNAL *)cnx->internal;
 }
 
+unsigned int fourd_next_command_id(FOURD *cnx)
+{
+    FOURD_INTERNAL *impl = fourd_internal(cnx);
 
-void _alias_str_replace(char *list_alias)
-{
-	char *loc=list_alias;
-	char *locm=NULL;
-	while((loc=strstr(loc,"] ["))!=NULL) {
-		if((loc-list_alias)>1) {
-			locm=loc;
-			locm--;
-			if(locm[0]!=']') {
-				loc[1]='\r';
-			}
-			else {
-				loc++;
-			}
-		}
-		else {
-			loc[1]='\r';
-		}
-	}
-}
-int traite_header_response(FOURD_RESULT* state)
-{
-	char *header=state->header;
-	FOURD_LONG8 ret_get_status=0;
-	//get status in the header
-	state->elmt=0;
-	ret_get_status=_get_status(state->header,&(state->status),&(state->error_code),state->error_string);
-	if(ret_get_status<0) {	
-		//Technical error in parse header status
-		return 1;
-	}
-	else if(ret_get_status>0) {
-		//The header is error-header
-		//nothing to do with error-header
-		return 1;
-	}
-	//The header is ok-header
-	//get Column-Count
-	{
-		char column_count[250];
-		if(get(header,"Column-Count",column_count,250)==0) {
-			state->row_type.nbColumn=atoi(column_count);
-			//memory allocate for column name and column type
-			state->row_type.Column=calloc(state->row_type.nbColumn,sizeof(FOURD_COLUMN));
-			Printf("Column-Count:%d\n",state->row_type.nbColumn);
-		}
-	}
-	//get Column-Types
-	{
-		char column_type[2048];
-		char *column=NULL;
-		unsigned int num=0;
-		char *context=NULL;
-		if(get(header,"Column-Types",column_type,2048)==0) {
-			Printf("Column-Types => '%s'\n",column_type);
-			column = strtok_s(column_type, " ",&context);
-			if(column!=NULL)
-			do{
-				Printf("Column %d: %s (%s)\n",num+1,column,stringFromType(typeFromString(column)));
-				if(num<state->row_type.nbColumn) {
-					state->row_type.Column[num].type=typeFromString(column);
-					strncpy_s(state->row_type.Column[num].sType,255,column,strlen(column)+1);
-				}
-				else {
-					Printf("Error: There is more column than Column-Count\n");
-				}
-				num++;
-				column = strtok_s(NULL, " ",&context);
-			}while(column!=NULL);
-			Printf("Fin de la lecture des colonnes\n");
-		}
-	}
-	//get Column-Aliases-Base64
-	{
-		char column_alias[2048];
-		char *alias=NULL;
-		unsigned int num=0;
-		char *context=NULL;
-		if(get(header,"Column-Aliases-Base64",column_alias,2048)==0) {
-			/* delete the last espace char if exist */
-			if(column_alias[strlen(column_alias)-1]==' ') {
-				column_alias[strlen(column_alias)-1]=0;
-			}
-			Printf("Column-Aliases-Base64 => '%s'\n",column_alias);
-			_alias_str_replace(column_alias);
-			alias = strtok_s(column_alias, "\r",&context);
-			if(alias!=NULL)
-			do{				
-				Printf("Alias %d: '%s'\n",num+1,alias);
-				if(num<state->row_type.nbColumn) {
-					/* erase [] */
-					if(*alias=='[' && alias[strlen(alias)-1]==']') {
-						strncpy_s(state->row_type.Column[num].sColumnName,255,alias+1,strlen(alias)-2);
-					} else {
-						strncpy_s(state->row_type.Column[num].sColumnName,255,alias,strlen(alias));
-					}					
-				}else {
-					Printf("Error: There is more alias than Column-Count\n");
-				}
-				num++;
-				alias = strtok_s(NULL, "\r",&context);
-			}while(alias!=NULL);
-			Printf("Fin de la lecture des alias\n");
-		}
-	}
-	//get Row-Count
-	{
-		char row_count[250];
-		if(get(header,"Row-Count",row_count,250)==0) {
-			state->row_count=atoi(row_count);
-			Printf("Row-Count:%d\n",state->row_count);
-		}
-	}
-	//get Row-Count-Sent
-	{
-		char row_count[250];
-		if(get(header,"Row-Count-Sent",row_count,250)==0) {
-			Printf("Row-Count-Sent:\"%s\" <=lut\n",row_count);
-			state->row_count_sent=atoi(row_count);
-			Printf("Row-Count-Sent:%d\n",state->row_count_sent);
-		}
-	}
-	//get Statement-ID
-	{
-		char statement_id[250];
-		if(get(header,"Statement-ID",statement_id,250)==0) {
-			state->id_statement=atoi(statement_id);
-			Printf("Statement-ID:%d\n",state->id_statement);
-		}
-	}
-	//Column-Updateability
-	{
-		char updateability[250];
-		state->updateability=1;
-		if(get(header,"Column-Updateability",updateability,250)==0) {
-			state->updateability=(strstr(updateability,"Y")!=NULL);
-			Printf("Column-Updateability:%s\n",updateability);
-			Printf("Column-Updateability:%d\n",state->updateability);
-		}
-	}
-	//get Result-Type
-	{
-		char result_type[250];
-		if(get(header,"Result-Type",result_type,250)==0) {
-			strstrip(result_type);
-			//if Result-Type containt more than 1 Result-type => multirequete => not supproted by this driver
-			if(strstr(result_type," ")!=NULL)
-			{
-				//multiquery not supproted by this driver
-				Printf("Result-Type:'%s'\n",result_type);
-				Printf("Position %d\n",strstr(result_type," ")-result_type);
-				Printferr("Error: Multiquery not supported\n");
-				return 1;
-			}
-			state->resultType=resultTypeFromString(result_type);
-			switch(state->resultType) {
-			case UPDATE_COUNT:
-				break;
-			case RESULT_SET:
-				break;
-			case UNKNOW:
-			default:
-				Printf("Error: %d Result-Type not supported",result_type);
-				break;
-			}
-		}
-	}
-	return 0;
+    if (impl == NULL)
+        return 1;
+    impl->command_id++;
+    if (impl->command_id == 0)
+        impl->command_id = 1;
+    return impl->command_id;
 }
 
-int receiv_check(FOURD *cnx,FOURD_RESULT *state)
+const char *fourd_protocol_version(FOURD *cnx)
 {
-	
-	socket_receiv_header(cnx,state);
-	if(traite_header_response(state)!=0) {
-		Printferr("Error in traite_header_response\n");
-		cnx->status=state->status;
-		cnx->error_code=state->error_code;
-		//_snprintf_s(cnx->error_string,ERROR_STRING_LENGTH,strlen(state->error_string),"%s",state->error_string);
-		_snprintf(cnx->error_string,ERROR_STRING_LENGTH,"%s",state->error_string);
-		//strncpy_s(cnx->error_string,ERROR_STRING_LENGTH,state->error_string,strlen(state->error_string));
-		//printf("traite_header_response return 1=> une erreur\n");
-		return 1;
-	}
-	cnx->status=state->status;
-	cnx->error_code=state->error_code;
-	strncpy_s(cnx->error_string,ERROR_STRING_LENGTH,state->error_string,ERROR_STRING_LENGTH);
-	return 0;
+    FOURD_INTERNAL *impl = fourd_internal(cnx);
+
+    if (impl != NULL && impl->options.protocol_version != NULL &&
+        impl->options.protocol_version[0] != '\0')
+        return impl->options.protocol_version;
+    return "13.0";
 }
-void _clear_atrr_cnx(FOURD *cnx)
+
+/* ------------------------------------------------------------------ */
+/* Little-endian primitives                                           */
+/* ------------------------------------------------------------------ */
+static void fourd_put_u16(FOURD_BUF *buf, uint16_t value)
 {
-	cnx->error_code=0L;
-	strcpy_s(cnx->error_string,ERROR_STRING_LENGTH,"");
-	cnx->updated_row=0L;
+    unsigned char bytes[2];
+
+    bytes[0] = (unsigned char)(value & 0xFF);
+    bytes[1] = (unsigned char)((value >> 8) & 0xFF);
+    fourd_buf_append(buf, bytes, sizeof(bytes));
 }
-void _free_data_result(FOURD_RESULT *res)
+
+static void fourd_put_u32(FOURD_BUF *buf, uint32_t value)
 {
-	//res->elmt
-	unsigned int nbCol=res->row_type.nbColumn;
-	unsigned int nbRow=res->row_count_sent;
-	unsigned int nbElmt=nbCol*nbRow;
-	unsigned int i=0;
-	FOURD_ELEMENT *pElmt=res->elmt;
-	if(pElmt==NULL) {
-		return;
-	}
-	for(i=0;i<nbElmt;i++,pElmt++) {
-		switch(pElmt->type) {
-			case VK_BOOLEAN:
-			case VK_BYTE:
-			case VK_WORD:
-			case VK_LONG:
-			case VK_LONG8:
-			case VK_REAL:
-			case VK_DURATION:
-			case VK_TIMESTAMP:
-			case VK_FLOAT:
-				Free(pElmt->pValue);
-				break;
-			case VK_STRING:
-				FreeString((FOURD_STRING *)pElmt->pValue);						
-				break;
-			case VK_BLOB:
-				FreeBlob((FOURD_BLOB *)pElmt->pValue);
-				break;
-			case VK_IMAGE:
-				Printferr("Image-Type not supported\n");
-				break;
-		}
-	}
+    unsigned char bytes[4];
+
+    bytes[0] = (unsigned char)(value & 0xFF);
+    bytes[1] = (unsigned char)((value >> 8) & 0xFF);
+    bytes[2] = (unsigned char)((value >> 16) & 0xFF);
+    bytes[3] = (unsigned char)((value >> 24) & 0xFF);
+    fourd_buf_append(buf, bytes, sizeof(bytes));
 }
-void *_copy(FOURD_TYPE type,void *org)
+
+static void fourd_put_u64(FOURD_BUF *buf, uint64_t value)
 {
-	void *buff=NULL;
-	int size=0;
-	if(org!=NULL)
-	{
-		switch(type) {
-			case VK_BOOLEAN:
-			case VK_BYTE:
-			case VK_WORD:
-			case VK_LONG:
-				Printf("*******Bind %d ********\n",*(FOURD_LONG*)org);
-			case VK_LONG8:
-			case VK_REAL:
-			case VK_DURATION:
-			case VK_TIMESTAMP:
-				buff=calloc(1,vk_sizeof(type));
-				memcpy(buff,org,vk_sizeof(type));
-				break;
-			case VK_FLOAT:
-				{
-					FOURD_FLOAT *f=org;
-					FOURD_FLOAT *cp=NULL;
-					cp=calloc(1,sizeof(FOURD_FLOAT));
-					cp->data=calloc(1,f->data_length);
-					cp->exp=f->exp;
-					cp->sign=f->sign;
-					cp->data_length=f->data_length;
-					memcpy(cp->data,f->data,f->data_length);
-					buff=cp;
-				}
-				break;
-			case VK_STRING:
-				{
-					FOURD_STRING *src=org;
-					FOURD_STRING *cp=NULL;
-					cp=calloc(1,sizeof(FOURD_STRING));
-					cp->data=calloc(src->length,2);	/* 2 bytes per char */
-					cp->length=src->length;
-					memcpy(cp->data,src->data,src->length*2);  /* 2 bytes per char */
-					buff=cp;
-				}
-				break;
-			case VK_BLOB:
-				{
-					FOURD_BLOB *src=org;
-					FOURD_BLOB *cp=NULL;
-					cp=calloc(1,sizeof(FOURD_BLOB));
-					cp->data=calloc(src->length,1);	
-					cp->length=src->length;
-					memcpy(cp->data,src->data,src->length);
-					buff=cp;
-				}
-				break;
-			case VK_IMAGE:
-				Printferr("Image-Type not supported\n");
-				break;
-		}
-	}
-	return buff;
+    unsigned char bytes[8];
+    int i;
+
+    for (i = 0; i < 8; i++)
+        bytes[i] = (unsigned char)((value >> (i * 8)) & 0xFF);
+    fourd_buf_append(buf, bytes, sizeof(bytes));
 }
-char *_serialize(char *data,int *size, FOURD_TYPE type, void *pObj)
+
+static uint16_t fourd_get_u16(const unsigned char *p)
 {
-	int lSize=0;
-	if(pObj!=NULL) {
-		switch(type) {
-			case VK_BOOLEAN:
-			case VK_BYTE:
-			case VK_WORD:
-			case VK_LONG:
-				Printf("*******Serialize %d ********\n",*(FOURD_LONG*)pObj);
-			case VK_LONG8:
-			case VK_REAL:
-			case VK_DURATION: 
-				lSize=vk_sizeof(type);
-				data=realloc(data,(*size)+lSize);
-				memcpy(data+*size,pObj,lSize);
-				*size+=lSize;
-				break;
-			case VK_TIMESTAMP:/* Use other procedure for serialize this one because structure can align */
-				{
-					FOURD_TIMESTAMP *o=pObj;
-					lSize=sizeof(o->year)+sizeof(o->mounth)+sizeof(o->day)+sizeof(o->milli);
-					data=realloc(data,(*size)+lSize);
-					memcpy(data+*size,&(o->year),2);
-					memcpy(data+*size+2,&(o->year),1);
-					memcpy(data+*size+3,&(o->year),1);
-					memcpy(data+*size+4,&(o->year),4);
-					*size+=lSize;
-				}
-				break;
-			case VK_FLOAT:
-				{
-					FOURD_FLOAT *o=pObj;
-					lSize=sizeof(o->exp)+sizeof(o->sign)+sizeof(o->data_length)+o->data_length;
-					data=realloc(data,(*size)+lSize);
-					memcpy(data+*size,&(o->exp),4);
-					memcpy(data+*size+4,&(o->sign),1);
-					memcpy(data+*size+5,&(o->data_length),4);
-					memcpy(data+*size+9,o->data,o->data_length);
-					*size+=lSize;
-				}
-				break;
-			case VK_STRING:
-				{
-					FOURD_STRING *o=pObj;
-					int len=o->length;
-					len=-len;
-					lSize=sizeof(o->length)+o->length*2;
-					data=realloc(data,(*size)+lSize);
-					memcpy(data+*size,&len,4);
-					memcpy(data+*size+4,o->data,o->length*2);
-					*size+=lSize;
-				}
-				break;
-			case VK_BLOB:
-				{
-					FOURD_BLOB *o=pObj;
-					lSize=sizeof(o->length)+o->length*2;
-					data=realloc(data,(*size)+lSize);
-					memcpy(data+*size,&(o->length),4);
-					memcpy(data+*size+4,o->data,o->length*2);
-					*size+=lSize;
-				}
-				break;
-			case VK_IMAGE:
-				Printferr("Image-Type not supported\n");
-				break;
-		}
-	}
-	return data;
-}void Free(void *p)
-{
-	if(p) {
-		free(p);
-		p=NULL;
-	}
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
-void FreeFloat(FOURD_FLOAT *p)
+
+static uint32_t fourd_get_u32(const unsigned char *p)
 {
-	if(p) {
-		Free(p->data);
-		Free(p); 
-	}
+    return (uint32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                      ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
 }
-void FreeString(FOURD_STRING *p)
+
+static uint64_t fourd_get_u64(const unsigned char *p)
 {
-	if(p) {
-		Free(p->data);
-		Free(p); 
-	}
+    uint64_t value = 0;
+    int i;
+
+    for (i = 7; i >= 0; i--)
+        value = (value << 8) | p[i];
+    return value;
 }
-void FreeBlob(FOURD_BLOB *p)
+
+/* ------------------------------------------------------------------ */
+/* Value copying and freeing                                          */
+/* ------------------------------------------------------------------ */
+void fourd_free_value(FOURD_TYPE type, void *value)
 {
-	if(p) {
-		Free(p->data);
-		Free(p);
-	}
+    if (value == NULL)
+        return;
+    switch (type) {
+    case VK_TEXT:
+    case VK_STRING: {
+        FOURD_STRING *s = (FOURD_STRING *)value;
+
+        free(s->data);
+        free(s);
+        break;
+    }
+    case VK_BLOB:
+    case VK_IMAGE:
+    case VK_BLOB_OBJ: {
+        FOURD_BLOB *b = (FOURD_BLOB *)value;
+
+        free(b->data);
+        free(b);
+        break;
+    }
+    case VK_FLOAT: {
+        FOURD_FLOAT *f = (FOURD_FLOAT *)value;
+
+        free(f->data);
+        free(f);
+        break;
+    }
+    default:
+        free(value);
+        break;
+    }
 }
-void PrintData(const void *data,unsigned int size)
+
+void *fourd_copy_value(FOURD_TYPE type, const void *value)
 {
-	const char *d=data;
-	unsigned int i=0;
-	if(size>=1)
-		Printf("0x%X",*(char *)(d+i));
-	for(i=1;i<size;i++) {
-		Printf(" 0x%X",*(char *)(d+i));
-	}
+    if (value == NULL)
+        return NULL;
+
+    switch (type) {
+    case VK_BOOLEAN:
+    case VK_BYTE:
+    case VK_WORD: {
+        void *copy = malloc(2);
+
+        if (copy != NULL)
+            memcpy(copy, value, 2);
+        return copy;
+    }
+    case VK_LONG: {
+        void *copy = malloc(4);
+
+        if (copy != NULL)
+            memcpy(copy, value, 4);
+        return copy;
+    }
+    case VK_LONG8:
+    case VK_REAL:
+    case VK_DURATION:
+    case VK_TIME:
+    case VK_TIMESTAMP: {
+        void *copy = malloc(8);
+
+        if (copy != NULL)
+            memcpy(copy, value, 8);
+        return copy;
+    }
+    case VK_FLOAT: {
+        const FOURD_FLOAT *src = (const FOURD_FLOAT *)value;
+        FOURD_FLOAT *copy;
+
+        if (src->data_length < 0)
+            return NULL;
+        copy = (FOURD_FLOAT *)calloc(1, sizeof(FOURD_FLOAT));
+        if (copy == NULL)
+            return NULL;
+        copy->exp = src->exp;
+        copy->sign = src->sign;
+        copy->data_length = src->data_length;
+        if (src->data_length > 0) {
+            copy->data = malloc((size_t)src->data_length);
+            if (copy->data == NULL) {
+                free(copy);
+                return NULL;
+            }
+            memcpy(copy->data, src->data, (size_t)src->data_length);
+        }
+        return copy;
+    }
+    case VK_TEXT:
+    case VK_STRING: {
+        const FOURD_STRING *src = (const FOURD_STRING *)value;
+        FOURD_STRING *copy;
+        size_t bytes;
+
+        if (src->length < 0 || src->data == NULL)
+            return NULL;
+        bytes = (size_t)src->length * 2;
+        copy = (FOURD_STRING *)calloc(1, sizeof(FOURD_STRING));
+        if (copy == NULL)
+            return NULL;
+        copy->length = src->length;
+        copy->data = (unsigned char *)calloc(1, bytes + 2);
+        if (copy->data == NULL) {
+            free(copy);
+            return NULL;
+        }
+        if (bytes > 0)
+            memcpy(copy->data, src->data, bytes);
+        return copy;
+    }
+    case VK_BLOB:
+    case VK_IMAGE:
+    case VK_BLOB_OBJ: {
+        const FOURD_BLOB *src = (const FOURD_BLOB *)value;
+        FOURD_BLOB *copy;
+
+        if (src->length < 0 || (src->length > 0 && src->data == NULL))
+            return NULL;
+        copy = (FOURD_BLOB *)calloc(1, sizeof(FOURD_BLOB));
+        if (copy == NULL)
+            return NULL;
+        copy->length = src->length;
+        copy->data = calloc(1, src->length > 0 ? (size_t)src->length : 1);
+        if (copy->data == NULL) {
+            free(copy);
+            return NULL;
+        }
+        if (src->length > 0)
+            memcpy(copy->data, src->data, (size_t)src->length);
+        return copy;
+    }
+    case VK_UNKNOW:
+        return NULL;
+    }
+    return NULL;
 }
+
+void fourd_result_clear_data(FOURD_RESULT *res)
+{
+    unsigned int i;
+    unsigned int count;
+
+    if (res == NULL)
+        return;
+    if (res->elmt == NULL) {
+        res->row_count_sent = 0;
+        return;
+    }
+    count = res->row_type.nbColumn * res->row_count_sent;
+    for (i = 0; i < count; i++) {
+        if (res->elmt[i].null == 0 && res->elmt[i].pValue != NULL)
+            fourd_free_value(res->elmt[i].type, res->elmt[i].pValue);
+    }
+    free(res->elmt);
+    res->elmt = NULL;
+    res->row_count_sent = 0;
+}
+
+void fourd_result_clear_columns(FOURD_RESULT *res)
+{
+    if (res == NULL)
+        return;
+    free(res->row_type.Column);
+    res->row_type.Column = NULL;
+    res->row_type.nbColumn = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Parameter serialization                                            */
+/* ------------------------------------------------------------------ */
+int fourd_serialize_value(FOURD_BUF *buf, FOURD_TYPE type, const void *value)
+{
+    if (value == NULL)
+        return 1;
+
+    switch (type) {
+    case VK_BOOLEAN:
+        fourd_put_u16(buf, (uint16_t)(*(const FOURD_BOOLEAN *)value));
+        return 0;
+    case VK_BYTE:
+        fourd_put_u16(buf, (uint16_t)(*(const FOURD_BYTE *)value));
+        return 0;
+    case VK_WORD:
+        fourd_put_u16(buf, (uint16_t)(*(const FOURD_WORD *)value));
+        return 0;
+    case VK_LONG:
+        fourd_put_u32(buf, (uint32_t)(*(const FOURD_LONG *)value));
+        return 0;
+    case VK_LONG8:
+        fourd_put_u64(buf, (uint64_t)(*(const FOURD_LONG8 *)value));
+        return 0;
+    case VK_DURATION:
+        fourd_put_u64(buf, (uint64_t)(*(const FOURD_DURATION *)value));
+        return 0;
+    case VK_REAL: {
+        uint64_t bits = 0;
+
+        memcpy(&bits, value, 8);
+        fourd_put_u64(buf, bits);
+        return 0;
+    }
+    case VK_TIME:
+    case VK_TIMESTAMP: {
+        const FOURD_TIMESTAMP *ts = (const FOURD_TIMESTAMP *)value;
+
+        fourd_put_u16(buf, (uint16_t)ts->year);
+        fourd_buf_append_char(buf, (char)ts->mounth);
+        fourd_buf_append_char(buf, (char)ts->day);
+        fourd_put_u32(buf, (uint32_t)ts->milli);
+        return 0;
+    }
+    case VK_FLOAT: {
+        const FOURD_FLOAT *f = (const FOURD_FLOAT *)value;
+
+        if (f->data_length < 0)
+            return 1;
+        fourd_put_u32(buf, (uint32_t)f->exp);
+        fourd_buf_append_char(buf, (char)f->sign);
+        fourd_put_u32(buf, (uint32_t)f->data_length);
+        return fourd_buf_append(buf, f->data, (size_t)f->data_length);
+    }
+    case VK_TEXT:
+    case VK_STRING: {
+        const FOURD_STRING *s = (const FOURD_STRING *)value;
+
+        if (s->length < 0 || (s->length > 0 && s->data == NULL))
+            return 1;
+        fourd_put_u32(buf, (uint32_t)(-(int32_t)s->length));
+        return fourd_buf_append(buf, s->data, (size_t)s->length * 2);
+    }
+    case VK_BLOB:
+    case VK_IMAGE:
+    case VK_BLOB_OBJ: {
+        const FOURD_BLOB *b = (const FOURD_BLOB *)value;
+
+        if (b->length < 0 || (b->length > 0 && b->data == NULL))
+            return 1;
+        fourd_put_u32(buf, (uint32_t)b->length);
+        return fourd_buf_append(buf, b->data, (size_t)b->length);
+    }
+    case VK_UNKNOW:
+        return 1;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Header helpers                                                     */
+/* ------------------------------------------------------------------ */
+static int fourd_ascii_ncasecmp(const char *a, const char *b, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb)
+            return (int)ca - (int)cb;
+        if (ca == '\0')
+            return 0;
+    }
+    return 0;
+}
+
+static char *fourd_header_dup(const char *headers, const char *name,
+                              size_t *out_len)
+{
+    const char *line;
+    size_t name_len;
+
+    if (headers == NULL || name == NULL)
+        return NULL;
+    name_len = strlen(name);
+    line = headers;
+    while (*line != '\0') {
+        const char *eol = strchr(line, '\n');
+        const char *end = eol != NULL ? eol : line + strlen(line);
+        const char *colon = memchr(line, ':', (size_t)(end - line));
+        const char *value;
+        const char *value_end;
+        char *copy;
+        size_t length;
+
+        if (colon != NULL) {
+            const char *key_end = colon;
+
+            while (key_end > line &&
+                   (key_end[-1] == ' ' || key_end[-1] == '\t'))
+                key_end--;
+            if ((size_t)(key_end - line) == name_len &&
+                fourd_ascii_ncasecmp(line, name, name_len) == 0) {
+                value = colon + 1;
+                while (value < end && (*value == ' ' || *value == '\t'))
+                    value++;
+                value_end = end;
+                while (value_end > value &&
+                       (value_end[-1] == ' ' || value_end[-1] == '\t' ||
+                        value_end[-1] == '\r'))
+                    value_end--;
+                length = (size_t)(value_end - value);
+                copy = (char *)malloc(length + 1);
+                if (copy == NULL)
+                    return NULL;
+                memcpy(copy, value, length);
+                copy[length] = '\0';
+                if (out_len != NULL)
+                    *out_len = length;
+                return copy;
+            }
+        }
+        if (eol == NULL)
+            break;
+        line = eol + 1;
+    }
+    return NULL;
+}
+
+int fourd_get_header(const char *headers, const char *name, char *value,
+                     size_t value_size)
+{
+    char *copy = fourd_header_dup(headers, name, NULL);
+
+    if (copy == NULL)
+        return 0;
+    if (value != NULL && value_size > 0) {
+        snprintf(value, value_size, "%s", copy);
+        free(copy);
+        return 1;
+    }
+    free(copy);
+    return 1;
+}
+
+static char *fourd_b64_encode(const unsigned char *data, size_t len,
+                              int *out_len)
+{
+    if (len > (size_t)INT_MAX) {
+        if (out_len != NULL)
+            *out_len = 0;
+        return NULL;
+    }
+    return (char *)base64_encode(data, (int)len, out_len);
+}
+
+static unsigned char *fourd_b64_decode(const char *data, size_t len,
+                                       int *out_len)
+{
+    if (len > (size_t)INT_MAX) {
+        if (out_len != NULL)
+            *out_len = 0;
+        return NULL;
+    }
+    return base64_decode((const unsigned char *)data, (int)len, out_len);
+}
+
+static void fourd_parse_aliases(const char *raw, FOURD_COLUMN *columns,
+                                unsigned int count)
+{
+    const char *p = raw;
+    unsigned int i;
+
+    if (raw == NULL)
+        return;
+    for (i = 0; i < count; i++) {
+        const char *start;
+        const char *end;
+        size_t length;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '\0')
+            break;
+        if (*p == '[') {
+            start = ++p;
+            while (*p != '\0' && *p != ']')
+                p++;
+            end = p;
+            if (*p == ']')
+                p++;
+        } else {
+            start = p;
+            while (*p != '\0' && *p != ' ' && *p != '\t')
+                p++;
+            end = p;
+        }
+        length = (size_t)(end - start);
+        if (length >= MAX_LENGTH_COLUMN_NAME)
+            length = MAX_LENGTH_COLUMN_NAME - 1;
+        memcpy(columns[i].sColumnName, start, length);
+        columns[i].sColumnName[length] = '\0';
+    }
+}
+
+static int fourd_parse_column_types(const char *raw, FOURD_COLUMN *columns,
+                                    unsigned int count)
+{
+    const char *p = raw;
+    unsigned int i;
+
+    for (i = 0; i < count; i++) {
+        const char *start;
+        char token[64];
+        size_t length;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        start = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t')
+            p++;
+        length = (size_t)(p - start);
+        if (length == 0 || length >= sizeof(token))
+            return 1;
+        memcpy(token, start, length);
+        token[length] = '\0';
+        columns[i].type = typeFromString(token);
+        if (columns[i].type == VK_UNKNOW)
+            return 1;
+        snprintf(columns[i].sType, sizeof(columns[i].sType), "%s", token);
+    }
+    return 0;
+}
+
+static int fourd_status_line_ok(const char *line)
+{
+    const char *p = line;
+
+    while (*p >= '0' && *p <= '9')
+        p++;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (fourd_ascii_ncasecmp(p, "OK", 2) == 0 &&
+        (p[2] == '\0' || p[2] == ' ' || p[2] == '\t'))
+        return 1;
+    if (fourd_ascii_ncasecmp(p, "ERROR", 5) == 0)
+        return 0;
+    return -1;
+}
+
+int fourd_protocol_read_header(FOURD *cnx, FOURD_RESULT *res)
+{
+    FOURD_BUF headers;
+    FOURD_BUF line;
+    char *status_line = NULL;
+    int ok = -1;
+
+    if (cnx == NULL || res == NULL)
+        return FOURD_ERROR;
+
+    res->status = FOURD_OK;
+    res->error_code = 0;
+    res->error_string[0] = '\0';
+
+    fourd_buf_init(&headers);
+    fourd_buf_init(&line);
+    for (;;) {
+        if (fourd_io_read_line(cnx, &line) != FOURD_OK) {
+            fourd_result_set_error(res, cnx->error_code,
+                                   cnx->error_string[0] != '\0'
+                                       ? cnx->error_string
+                                       : "I/O error while reading response");
+            fourd_buf_free(&headers);
+            fourd_buf_free(&line);
+            free(status_line);
+            return FOURD_ERROR;
+        }
+        if (line.len == 0)
+            break;
+        if (status_line == NULL)
+            status_line = fourd_buf_detach_string(&line);
+        if (fourd_buf_append(&headers, line.data, line.len) != 0 ||
+            fourd_buf_append_char(&headers, '\n') != 0) {
+            fourd_result_set_error(res, -1, "out of memory");
+            fourd_buf_free(&headers);
+            fourd_buf_free(&line);
+            free(status_line);
+            return FOURD_ERROR;
+        }
+    }
+    fourd_buf_free(&line);
+
+    if (status_line == NULL) {
+        fourd_result_set_error(res, -1, "empty response from 4D SQL server");
+        fourd_buf_free(&headers);
+        return FOURD_ERROR;
+    }
+    ok = fourd_status_line_ok(status_line);
+    if (ok < 0) {
+        fourd_result_set_errorf(res, -1, "unexpected response line: %s",
+                                status_line);
+        fourd_set_error(cnx, res->error_code, res->error_string);
+        free(status_line);
+        fourd_buf_free(&headers);
+        return FOURD_ERROR;
+    }
+
+    snprintf(res->header, sizeof(res->header), "%s",
+             headers.data != NULL ? headers.data : "");
+    res->header_size = (unsigned int)strlen(res->header);
+
+    if (!ok) {
+        char *code_text = fourd_header_dup(headers.data, "Error-Code", NULL);
+        char *description = NULL;
+        char *description64 =
+            fourd_header_dup(headers.data, "Error-Description-Base64", NULL);
+        FOURD_LONG8 code = -1;
+
+        if (code_text != NULL) {
+            code = (FOURD_LONG8)strtoll(code_text, NULL, 10);
+            free(code_text);
+        }
+        if (description64 != NULL) {
+            int length = 0;
+            unsigned char *decoded =
+                fourd_b64_decode(description64, strlen(description64), &length);
+
+            free(description64);
+            if (decoded != NULL) {
+                decoded[length] = '\0';
+                description = (char *)decoded;
+            }
+        }
+        if (description == NULL)
+            description =
+                fourd_header_dup(headers.data, "Error-Description", NULL);
+        if (description == NULL)
+            description =
+                fourd_header_dup(headers.data, "Error-Message", NULL);
+        fourd_result_set_error(res, code,
+                               description != NULL
+                                   ? description
+                                   : "4D SQL server returned an error");
+        fourd_set_error(cnx, res->error_code, res->error_string);
+        free(description);
+        free(status_line);
+        fourd_buf_free(&headers);
+        return FOURD_ERROR;
+    }
+
+    {
+        char value[256];
+
+        if (fourd_get_header(headers.data, "Result-Type", value,
+                             sizeof(value)))
+            res->resultType = resultTypeFromString(value);
+        if (fourd_get_header(headers.data, "Statement-ID", value,
+                             sizeof(value)))
+            res->id_statement = atoi(value);
+        if (fourd_get_header(headers.data, "Command-Index", value,
+                             sizeof(value)))
+            res->id_commande = atoi(value);
+        if (fourd_get_header(headers.data, "Row-Count", value, sizeof(value)))
+            res->row_count = (unsigned int)strtoul(value, NULL, 10);
+        if (fourd_get_header(headers.data, "Row-Count-Sent", value,
+                             sizeof(value)))
+            res->row_count_sent = (unsigned int)strtoul(value, NULL, 10);
+        if (fourd_get_header(headers.data, "Column-Updateability", value,
+                             sizeof(value)))
+            res->updateability = strchr(value, 'Y') != NULL;
+    }
+
+    {
+        char value[256];
+
+        if (fourd_get_header(headers.data, "Column-Count", value,
+                             sizeof(value))) {
+            unsigned long count = strtoul(value, NULL, 10);
+            char *types =
+                fourd_header_dup(headers.data, "Column-Types", NULL);
+
+            if (count > FOURD_MAX_COLUMNS) {
+                fourd_result_set_error(res, -1, "too many columns");
+                fourd_set_error(cnx, res->error_code, res->error_string);
+                free(types);
+                free(status_line);
+                fourd_buf_free(&headers);
+                return FOURD_ERROR;
+            }
+            if (count > 0) {
+                FOURD_COLUMN *columns;
+                char *aliases;
+
+                if (types == NULL) {
+                    fourd_result_set_error(res, -1,
+                                           "response has no column types");
+                    fourd_set_error(cnx, res->error_code,
+                                    res->error_string);
+                    free(status_line);
+                    fourd_buf_free(&headers);
+                    return FOURD_ERROR;
+                }
+                columns = (FOURD_COLUMN *)calloc(count, sizeof(FOURD_COLUMN));
+                if (columns == NULL ||
+                    fourd_parse_column_types(types, columns,
+                                             (unsigned int)count) != 0) {
+                    free(columns);
+                    free(types);
+                    fourd_result_set_error(res, -1,
+                                           "invalid column type list");
+                    fourd_set_error(cnx, res->error_code,
+                                    res->error_string);
+                    free(status_line);
+                    fourd_buf_free(&headers);
+                    return FOURD_ERROR;
+                }
+
+                aliases = fourd_header_dup(
+                    headers.data, "Column-Aliases-Base64", NULL);
+                if (aliases != NULL) {
+                    int length = 0;
+                    unsigned char *decoded =
+                        fourd_b64_decode(aliases, strlen(aliases), &length);
+
+                    free(aliases);
+                    if (decoded != NULL) {
+                        decoded[length] = '\0';
+                        fourd_parse_aliases((char *)decoded, columns,
+                                            (unsigned int)count);
+                        free(decoded);
+                    }
+                } else {
+                    aliases =
+                        fourd_header_dup(headers.data, "Column-Aliases", NULL);
+                    if (aliases != NULL) {
+                        fourd_parse_aliases(aliases, columns,
+                                            (unsigned int)count);
+                        free(aliases);
+                    }
+                }
+
+                fourd_result_clear_columns(res);
+                res->row_type.Column = columns;
+                res->row_type.nbColumn = (unsigned int)count;
+            }
+            free(types);
+        }
+    }
+
+    free(status_line);
+    fourd_buf_free(&headers);
+    return FOURD_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cell and row decoding                                              */
+/* ------------------------------------------------------------------ */
+static int fourd_parse_cell_value(FOURD *cnx, FOURD_TYPE type, void **out)
+{
+    unsigned char b[16];
+    int32_t signed_length;
+    uint32_t length;
+
+    *out = NULL;
+
+    switch (type) {
+    case VK_BOOLEAN:
+    case VK_BYTE:
+    case VK_WORD: {
+        void *value;
+
+        if (fourd_io_read_exact(cnx, b, 2) != FOURD_OK)
+            return FOURD_ERROR;
+        value = malloc(2);
+        if (value == NULL)
+            return FOURD_ERROR;
+        memcpy(value, b, 2);
+        *out = value;
+        return FOURD_OK;
+    }
+    case VK_LONG: {
+        void *value;
+
+        if (fourd_io_read_exact(cnx, b, 4) != FOURD_OK)
+            return FOURD_ERROR;
+        value = malloc(4);
+        if (value == NULL)
+            return FOURD_ERROR;
+        memcpy(value, b, 4);
+        *out = value;
+        return FOURD_OK;
+    }
+    case VK_LONG8:
+    case VK_DURATION: {
+        void *value;
+
+        if (fourd_io_read_exact(cnx, b, 8) != FOURD_OK)
+            return FOURD_ERROR;
+        value = malloc(8);
+        if (value == NULL)
+            return FOURD_ERROR;
+        memcpy(value, b, 8);
+        *out = value;
+        return FOURD_OK;
+    }
+    case VK_REAL: {
+        uint64_t bits;
+        double d;
+        void *value;
+
+        if (fourd_io_read_exact(cnx, b, 8) != FOURD_OK)
+            return FOURD_ERROR;
+        bits = fourd_get_u64(b);
+        memcpy(&d, &bits, sizeof(d));
+        value = malloc(sizeof(d));
+        if (value == NULL)
+            return FOURD_ERROR;
+        memcpy(value, &d, sizeof(d));
+        *out = value;
+        return FOURD_OK;
+    }
+    case VK_TIME:
+    case VK_TIMESTAMP: {
+        FOURD_TIMESTAMP *ts;
+
+        if (fourd_io_read_exact(cnx, b, 8) != FOURD_OK)
+            return FOURD_ERROR;
+        ts = (FOURD_TIMESTAMP *)calloc(1, sizeof(*ts));
+        if (ts == NULL)
+            return FOURD_ERROR;
+        ts->year = (int16_t)fourd_get_u16(b);
+        ts->mounth = (char)b[2];
+        ts->day = (char)b[3];
+        ts->milli = fourd_get_u32(b + 4);
+        *out = ts;
+        return FOURD_OK;
+    }
+    case VK_FLOAT: {
+        FOURD_FLOAT *f;
+
+        if (fourd_io_read_exact(cnx, b, 9) != FOURD_OK)
+            return FOURD_ERROR;
+        signed_length = (int32_t)fourd_get_u32(b + 5);
+        if (signed_length < 0 ||
+            (uint32_t)signed_length > FOURD_MAX_CELL) {
+            fourd_set_error(cnx, -1, "invalid FLOAT payload length");
+            return FOURD_ERROR;
+        }
+        f = (FOURD_FLOAT *)calloc(1, sizeof(*f));
+        if (f == NULL)
+            return FOURD_ERROR;
+        f->exp = (int32_t)fourd_get_u32(b);
+        f->sign = (char)b[4];
+        f->data_length = signed_length;
+        if (signed_length > 0) {
+            f->data = malloc((size_t)signed_length);
+            if (f->data == NULL) {
+                free(f);
+                return FOURD_ERROR;
+            }
+            if (fourd_io_read_exact(cnx, f->data, (size_t)signed_length) !=
+                FOURD_OK) {
+                free(f->data);
+                free(f);
+                return FOURD_ERROR;
+            }
+        }
+        *out = f;
+        return FOURD_OK;
+    }
+    case VK_TEXT:
+    case VK_STRING: {
+        FOURD_STRING *s;
+
+        if (fourd_io_read_exact(cnx, b, 4) != FOURD_OK)
+            return FOURD_ERROR;
+        signed_length = (int32_t)fourd_get_u32(b);
+
+        if (signed_length < 0) {
+            uint64_t units = (uint64_t)(-(int64_t)signed_length);
+            size_t bytes;
+
+            if (units > FOURD_MAX_CELL / 2) {
+                fourd_set_error(cnx, -1, "invalid STRING payload length");
+                return FOURD_ERROR;
+            }
+            bytes = (size_t)units * 2;
+            s = (FOURD_STRING *)calloc(1, sizeof(*s));
+            if (s == NULL)
+                return FOURD_ERROR;
+            s->length = (int32_t)units;
+            s->data = (unsigned char *)calloc(1, bytes + 2);
+            if (s->data == NULL) {
+                free(s);
+                return FOURD_ERROR;
+            }
+            if (bytes > 0 &&
+                fourd_io_read_exact(cnx, s->data, bytes) != FOURD_OK) {
+                free(s->data);
+                free(s);
+                return FOURD_ERROR;
+            }
+            *out = s;
+            return FOURD_OK;
+        }
+
+        /* Positive length: UTF-8 bytes.  Convert to the UTF-16LE form used
+         * by the public FOURD_STRING API. */
+        length = (uint32_t)signed_length;
+        if (length > FOURD_MAX_CELL) {
+            fourd_set_error(cnx, -1, "invalid STRING payload length");
+            return FOURD_ERROR;
+        }
+        {
+            unsigned char *raw = NULL;
+            unsigned char *utf16 = NULL;
+            int units = 0;
+
+            if (length > 0) {
+                raw = (unsigned char *)malloc((size_t)length + 1);
+                if (raw == NULL)
+                    return FOURD_ERROR;
+                if (fourd_io_read_exact(cnx, raw, (size_t)length) !=
+                    FOURD_OK) {
+                    free(raw);
+                    return FOURD_ERROR;
+                }
+                raw[length] = '\0';
+            }
+            if (fourd_utf8_to_utf16le(raw, (size_t)length, &utf16,
+                                      &units) != 0) {
+                free(raw);
+                return FOURD_ERROR;
+            }
+            free(raw);
+            s = (FOURD_STRING *)calloc(1, sizeof(*s));
+            if (s == NULL) {
+                free(utf16);
+                return FOURD_ERROR;
+            }
+            s->length = (int32_t)units;
+            s->data = utf16;
+            *out = s;
+            return FOURD_OK;
+        }
+    }
+    case VK_BLOB:
+    case VK_IMAGE:
+    case VK_BLOB_OBJ: {
+        FOURD_BLOB *blob;
+
+        if (fourd_io_read_exact(cnx, b, 4) != FOURD_OK)
+            return FOURD_ERROR;
+        signed_length = (int32_t)fourd_get_u32(b);
+        if (signed_length < 0 ||
+            (uint32_t)signed_length > FOURD_MAX_CELL) {
+            fourd_set_error(cnx, -1, "invalid BLOB payload length");
+            return FOURD_ERROR;
+        }
+        blob = (FOURD_BLOB *)calloc(1, sizeof(*blob));
+        if (blob == NULL)
+            return FOURD_ERROR;
+        blob->length = signed_length;
+        blob->data = calloc(1, signed_length > 0 ? (size_t)signed_length : 1);
+        if (blob->data == NULL) {
+            free(blob);
+            return FOURD_ERROR;
+        }
+        if (signed_length > 0 &&
+            fourd_io_read_exact(cnx, blob->data, (size_t)signed_length) !=
+                FOURD_OK) {
+            free(blob->data);
+            free(blob);
+            return FOURD_ERROR;
+        }
+        *out = blob;
+        return FOURD_OK;
+    }
+    default:
+        fourd_set_errorf(cnx, -1, "unsupported column type %s",
+                         stringFromType(type));
+        return FOURD_ERROR;
+    }
+}
+
+static void fourd_free_element_array(const FOURD_ROW_TYPE *row_type,
+                                     FOURD_ELEMENT *elmt,
+                                     unsigned int row_count_sent)
+{
+    unsigned int i;
+    unsigned int count;
+
+    if (elmt == NULL)
+        return;
+    count = row_type->nbColumn * row_count_sent;
+    for (i = 0; i < count; i++) {
+        if (elmt[i].null == 0 && elmt[i].pValue != NULL)
+            fourd_free_value(elmt[i].type, elmt[i].pValue);
+    }
+    free(elmt);
+}
+
+static int fourd_parse_rows(FOURD *cnx, FOURD_RESULT *res,
+                            const FOURD_ROW_TYPE *row_type)
+{
+    unsigned int nb_row = res->row_count_sent;
+    unsigned int nb_col = row_type != NULL ? row_type->nbColumn : 0;
+    unsigned int row;
+    unsigned int col;
+    unsigned int total;
+
+    if (nb_row == 0)
+        return FOURD_OK;
+    if (nb_col == 0) {
+        fourd_result_set_error(res, -1, "result set has no column metadata");
+        return FOURD_ERROR;
+    }
+    if (nb_col > (unsigned int)-1 / nb_row) {
+        fourd_result_set_error(res, -1, "result set is too large");
+        return FOURD_ERROR;
+    }
+    total = nb_col * nb_row;
+    if (total > FOURD_MAX_CELL / sizeof(FOURD_ELEMENT)) {
+        fourd_result_set_error(res, -1, "result set is too large");
+        return FOURD_ERROR;
+    }
+    res->elmt = (FOURD_ELEMENT *)calloc(total, sizeof(FOURD_ELEMENT));
+    if (res->elmt == NULL) {
+        fourd_result_set_error(res, -1, "out of memory");
+        return FOURD_ERROR;
+    }
+
+    for (row = 0; row < nb_row; row++) {
+        if (res->updateability) {
+            unsigned char status;
+
+            if (fourd_io_read_exact(cnx, &status, 1) != FOURD_OK) {
+                fourd_result_set_error(res, cnx->error_code,
+                                       cnx->error_string);
+                goto fail;
+            }
+            if (status == '1') {
+                unsigned char unused[4];
+
+                if (fourd_io_read_exact(cnx, unused, 4) != FOURD_OK) {
+                    fourd_result_set_error(res, cnx->error_code,
+                                           cnx->error_string);
+                    goto fail;
+                }
+            } else if (status == '2') {
+                unsigned char code[4];
+
+                (void)fourd_io_read_exact(cnx, code, 4);
+                fourd_result_set_error(res, -1,
+                                       "server reported an error for a row");
+                goto fail;
+            } else if (status != '0') {
+                fourd_result_set_errorf(res, -1,
+                                        "unexpected row status 0x%02x",
+                                        status);
+                goto fail;
+            }
+        }
+
+        for (col = 0; col < nb_col; col++) {
+            FOURD_ELEMENT *element = &res->elmt[row * nb_col + col];
+            unsigned char status;
+
+            element->type = row_type->Column[col].type;
+            element->null = 1;
+            if (fourd_io_read_exact(cnx, &status, 1) != FOURD_OK) {
+                fourd_result_set_error(res, cnx->error_code,
+                                       cnx->error_string);
+                goto fail;
+            }
+            if (status == '0') {
+                element->null = 1;
+            } else if (status == '1') {
+                element->null = 0;
+                if (fourd_parse_cell_value(cnx, element->type,
+                                           &element->pValue) != FOURD_OK) {
+                    fourd_result_set_error(
+                        res, cnx->error_code,
+                        cnx->error_string[0] != '\0'
+                            ? cnx->error_string
+                            : "cannot decode cell value");
+                    goto fail;
+                }
+            } else if (status == '2') {
+                unsigned char code[4];
+
+                (void)fourd_io_read_exact(cnx, code, 4);
+                fourd_result_set_errorf(
+                    res, (FOURD_LONG8)(int32_t)fourd_get_u32(code),
+                    "server reported an error for cell (row %u, column %u)",
+                    row + 1, col + 1);
+                goto fail;
+            } else {
+                fourd_result_set_errorf(res, -1,
+                                        "unexpected cell status 0x%02x",
+                                        status);
+                goto fail;
+            }
+        }
+    }
+    return FOURD_OK;
+
+fail:
+    fourd_free_element_array(row_type, res->elmt, nb_row);
+    res->elmt = NULL;
+    res->row_count_sent = 0;
+    return FOURD_ERROR;
+}
+
+static int fourd_parse_update_count(FOURD *cnx, FOURD_RESULT *res)
+{
+    unsigned int count = res->row_count_sent == 0 ? 1 : res->row_count_sent;
+    unsigned int i;
+    FOURD_LONG8 total = 0;
+    unsigned char b[8];
+
+    if (count > 1000000) {
+        fourd_result_set_error(res, -1, "too many update-count rows");
+        return FOURD_ERROR;
+    }
+    for (i = 0; i < count; i++) {
+        if (fourd_io_read_exact(cnx, b, 8) != FOURD_OK) {
+            fourd_result_set_error(res, cnx->error_code, cnx->error_string);
+            return FOURD_ERROR;
+        }
+        total += (FOURD_LONG8)fourd_get_u64(b);
+    }
+    cnx->updated_row = total;
+    return FOURD_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Protocol commands                                                  */
+/* ------------------------------------------------------------------ */
+int fourd_protocol_login(FOURD *cnx, const char *user, const char *password,
+                         const char *image_type)
+{
+    FOURD_RESULT result;
+    FOURD_BUF request;
+    char *user_b64 = NULL;
+    char *password_b64 = NULL;
+    int length = 0;
+    int status;
+
+    if (cnx == NULL)
+        return FOURD_ERROR;
+    if (user == NULL)
+        user = "";
+    if (password == NULL)
+        password = "";
+    if (image_type == NULL)
+        image_type = DEFAULT_IMAGE_TYPE;
+
+    user_b64 = fourd_b64_encode((const unsigned char *)user, strlen(user),
+                                &length);
+    if (user_b64 == NULL) {
+        fourd_set_error(cnx, -1, "cannot encode user name");
+        return FOURD_ERROR;
+    }
+    password_b64 =
+        fourd_b64_encode((const unsigned char *)password, strlen(password),
+                         &length);
+    if (password_b64 == NULL) {
+        free(user_b64);
+        fourd_set_error(cnx, -1, "cannot encode password");
+        return FOURD_ERROR;
+    }
+
+    fourd_buf_init(&request);
+    if (fourd_buf_appendf(
+            &request,
+            "%03u LOGIN\r\n"
+            "USER-NAME-BASE64:%s\r\n"
+            "USER-PASSWORD-BASE64:%s\r\n"
+            "PREFERRED-IMAGE-TYPES:%s\r\n"
+            "REPLY-WITH-BASE64-TEXT:Y\r\n"
+            "PROTOCOL-VERSION:%s\r\n"
+            "\r\n",
+            fourd_next_command_id(cnx), user_b64, password_b64, image_type,
+            fourd_protocol_version(cnx)) != 0) {
+        free(user_b64);
+        free(password_b64);
+        fourd_buf_free(&request);
+        fourd_set_error(cnx, -1, "out of memory");
+        return FOURD_ERROR;
+    }
+    free(user_b64);
+    free(password_b64);
+
+    if (fourd_io_write(cnx, request.data, request.len) != FOURD_OK) {
+        fourd_buf_free(&request);
+        return FOURD_ERROR;
+    }
+    fourd_buf_free(&request);
+
+    memset(&result, 0, sizeof(result));
+    result.cnx = cnx;
+    status = fourd_protocol_read_header(cnx, &result);
+    fourd_result_clear_columns(&result);
+    if (status != FOURD_OK)
+        return FOURD_ERROR;
+    cnx->status = FOURD_OK;
+    cnx->error_code = 0;
+    cnx->error_string[0] = '\0';
+    return FOURD_OK;
+}
+
+int fourd_protocol_logout(FOURD *cnx)
+{
+    FOURD_RESULT result;
+    FOURD_BUF request;
+
+    if (cnx == NULL)
+        return FOURD_ERROR;
+    fourd_buf_init(&request);
+    if (fourd_buf_appendf(&request, "%03u LOGOUT\r\n\r\n",
+                          fourd_next_command_id(cnx)) != 0) {
+        fourd_buf_free(&request);
+        return FOURD_ERROR;
+    }
+    if (fourd_io_write(cnx, request.data, request.len) != FOURD_OK) {
+        fourd_buf_free(&request);
+        return FOURD_ERROR;
+    }
+    fourd_buf_free(&request);
+
+    memset(&result, 0, sizeof(result));
+    result.cnx = cnx;
+    if (fourd_protocol_read_header(cnx, &result) != FOURD_OK) {
+        fourd_result_clear_columns(&result);
+        return FOURD_ERROR;
+    }
+    fourd_result_clear_columns(&result);
+    return FOURD_OK;
+}
+
+int fourd_protocol_query(FOURD *cnx, const char *query, unsigned int nbParam,
+                         const FOURD_ELEMENT *param, FOURD_RESULT *result)
+{
+    FOURD_BUF request;
+    char *query_b64;
+    unsigned int i;
+    unsigned int page;
+    int length = 0;
+    int status;
+
+    if (cnx == NULL || query == NULL || result == NULL)
+        return FOURD_ERROR;
+    query_b64 =
+        fourd_b64_encode((const unsigned char *)query, strlen(query), &length);
+    if (query_b64 == NULL) {
+        fourd_result_set_error(result, -1, "cannot encode query");
+        fourd_set_error(cnx, -1, "cannot encode query");
+        return FOURD_ERROR;
+    }
+
+    page = fourd_internal(cnx) != NULL &&
+                   fourd_internal(cnx)->options.fetch_page_size != 0
+               ? fourd_internal(cnx)->options.fetch_page_size
+               : FOURD_DEFAULT_FETCH_PAGE_SIZE;
+
+    fourd_buf_init(&request);
+    if (fourd_buf_appendf(&request,
+                          "%03u EXECUTE-STATEMENT\r\n"
+                          "STATEMENT-BASE64:%s\r\n"
+                          "Output-Mode:release\r\n"
+                          "FIRST-PAGE-SIZE:%u\r\n",
+                          fourd_next_command_id(cnx), query_b64, page) != 0) {
+        free(query_b64);
+        fourd_buf_free(&request);
+        fourd_result_set_error(result, -1, "out of memory");
+        fourd_set_error(cnx, -1, "out of memory");
+        return FOURD_ERROR;
+    }
+    free(query_b64);
+
+    if (nbParam > 0) {
+        if (fourd_buf_append_str(&request, "PARAMETER-TYPES:") != 0) {
+            fourd_buf_free(&request);
+            fourd_result_set_error(result, -1, "out of memory");
+            return FOURD_ERROR;
+        }
+        for (i = 0; i < nbParam; i++) {
+            if (param[i].type == VK_UNKNOW ||
+                fourd_buf_appendf(
+                    &request, " %s",
+                    param[i].type == VK_TIMESTAMP
+                        ? "VK_TIME"
+                        : stringFromType(param[i].type)) != 0) {
+                fourd_buf_free(&request);
+                fourd_result_set_error(result, -1,
+                                       "invalid parameter type");
+                fourd_set_error(cnx, -1, "invalid parameter type");
+                return FOURD_ERROR;
+            }
+        }
+        if (fourd_buf_append_str(&request, "\r\n") != 0) {
+            fourd_buf_free(&request);
+            fourd_result_set_error(result, -1, "out of memory");
+            return FOURD_ERROR;
+        }
+    }
+    if (fourd_buf_append_str(&request, "\r\n") != 0) {
+        fourd_buf_free(&request);
+        fourd_result_set_error(result, -1, "out of memory");
+        return FOURD_ERROR;
+    }
+
+    for (i = 0; i < nbParam; i++) {
+        char null = param[i].null ? '0' : '1';
+
+        if (fourd_buf_append_char(&request, null) != 0) {
+            fourd_buf_free(&request);
+            fourd_result_set_error(result, -1, "out of memory");
+            return FOURD_ERROR;
+        }
+        if (null == '1' &&
+            fourd_serialize_value(&request, param[i].type,
+                                  param[i].pValue) != 0) {
+            fourd_buf_free(&request);
+            fourd_result_set_error(result, -1,
+                                   "cannot serialize parameter");
+            fourd_set_error(cnx, -1, "cannot serialize parameter");
+            return FOURD_ERROR;
+        }
+    }
+
+    if (fourd_io_write(cnx, request.data, request.len) != FOURD_OK) {
+        fourd_buf_free(&request);
+        fourd_result_set_error(result, cnx->error_code, cnx->error_string);
+        return FOURD_ERROR;
+    }
+    fourd_buf_free(&request);
+
+    if (fourd_protocol_read_header(cnx, result) != FOURD_OK)
+        return FOURD_ERROR;
+
+    result->cnx = cnx;
+    result->first_row = 0;
+    result->numRow = -1;
+
+    switch (result->resultType) {
+    case UPDATE_COUNT:
+        result->elmt = NULL;
+        cnx->updated_row = 0;
+        status = fourd_parse_update_count(cnx, result);
+        return status;
+    case RESULT_SET:
+        cnx->updated_row = -1;
+        return fourd_parse_rows(cnx, result, &result->row_type);
+    default:
+        fourd_result_set_error(result, -1,
+                               "unsupported result type in response");
+        fourd_set_error(cnx, -1, "unsupported result type in response");
+        return FOURD_ERROR;
+    }
+}
+
+int fourd_protocol_fetch(FOURD *cnx, FOURD_RESULT *result, unsigned int first,
+                         unsigned int last)
+{
+    FOURD_RESULT tmp;
+    FOURD_BUF request;
+    FOURD_ROW_TYPE old_row_type;
+    FOURD_ELEMENT *old_elmt;
+    unsigned int old_sent;
+    const FOURD_ROW_TYPE *row_type;
+    int status;
+
+    if (cnx == NULL || result == NULL || last < first)
+        return FOURD_ERROR;
+
+    fourd_buf_init(&request);
+    if (fourd_buf_appendf(&request,
+                          "%03u FETCH-RESULT\r\n"
+                          "STATEMENT-ID:%d\r\n"
+                          "COMMAND-INDEX:%03d\r\n"
+                          "FIRST-ROW-INDEX:%u\r\n"
+                          "LAST-ROW-INDEX:%u\r\n"
+                          "OUTPUT-MODE:RELEASE\r\n"
+                          "\r\n",
+                          fourd_next_command_id(cnx), result->id_statement,
+                          result->id_commande, first, last) != 0) {
+        fourd_buf_free(&request);
+        return FOURD_ERROR;
+    }
+    if (fourd_io_write(cnx, request.data, request.len) != FOURD_OK) {
+        fourd_buf_free(&request);
+        fourd_result_set_error(result, cnx->error_code, cnx->error_string);
+        return FOURD_ERROR;
+    }
+    fourd_buf_free(&request);
+
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.cnx = cnx;
+    tmp.updateability = result->updateability;
+    tmp.row_count = result->row_count;
+    tmp.row_count_sent = last - first + 1;
+
+    status = fourd_protocol_read_header(cnx, &tmp);
+    if (status != FOURD_OK) {
+        fourd_result_set_error(result, tmp.error_code, tmp.error_string);
+        fourd_result_clear_columns(&tmp);
+        fourd_free_element_array(&tmp.row_type, tmp.elmt, tmp.row_count_sent);
+        return FOURD_ERROR;
+    }
+
+    row_type = tmp.row_type.nbColumn > 0 ? &tmp.row_type : &result->row_type;
+    if (fourd_parse_rows(cnx, &tmp, row_type) != FOURD_OK) {
+        fourd_result_set_error(result, tmp.error_code, tmp.error_string);
+        fourd_result_clear_columns(&tmp);
+        fourd_free_element_array(&tmp.row_type, tmp.elmt, tmp.row_count_sent);
+        return FOURD_ERROR;
+    }
+
+    old_elmt = result->elmt;
+    old_sent = result->row_count_sent;
+    old_row_type = result->row_type;
+
+    if (tmp.row_type.nbColumn > 0) {
+        fourd_result_clear_columns(result);
+        result->row_type = tmp.row_type;
+        tmp.row_type.Column = NULL;
+        tmp.row_type.nbColumn = 0;
+    }
+
+    result->elmt = tmp.elmt;
+    tmp.elmt = NULL;
+    result->row_count_sent = tmp.row_count_sent;
+    result->first_row = first;
+    result->updateability = tmp.updateability;
+    result->status = FOURD_OK;
+    result->error_code = 0;
+    result->error_string[0] = '\0';
+
+    fourd_free_element_array(&old_row_type, old_elmt, old_sent);
+    fourd_result_clear_columns(&tmp);
+    return FOURD_OK;
+}
+
+int fourd_protocol_close_statement(FOURD *cnx, int statement_id)
+{
+    FOURD_RESULT result;
+    FOURD_BUF request;
+    int status;
+
+    if (cnx == NULL)
+        return FOURD_ERROR;
+    fourd_buf_init(&request);
+    if (fourd_buf_appendf(&request,
+                          "%03u CLOSE-STATEMENT\r\n"
+                          "STATEMENT-ID:%d\r\n\r\n",
+                          fourd_next_command_id(cnx), statement_id) != 0) {
+        fourd_buf_free(&request);
+        return FOURD_ERROR;
+    }
+    if (fourd_io_write(cnx, request.data, request.len) != FOURD_OK) {
+        fourd_buf_free(&request);
+        return FOURD_ERROR;
+    }
+    fourd_buf_free(&request);
+
+    memset(&result, 0, sizeof(result));
+    result.cnx = cnx;
+    status = fourd_protocol_read_header(cnx, &result);
+    fourd_result_clear_columns(&result);
+    return status == FOURD_OK ? FOURD_OK : FOURD_ERROR;
+}
+
+
+
+

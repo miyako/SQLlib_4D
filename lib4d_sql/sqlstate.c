@@ -1,6 +1,8 @@
 #include "fourd.h"
 const char * fourd_sqlstate(FOURD *cnx)
 {
+	if (cnx == NULL || cnx->error_code == 0)
+		return "00000";
 	switch(cnx->error_code){
 		case -10060: return "08001";/* Unable to connect to server => Client unable to establish connection */
 		case -1: return "01S00";
