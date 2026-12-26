@@ -279,8 +279,9 @@ jobs:
           test -n "$ZIP"
           mkdir -p windows-package
           unzip -q "$ZIP" -d windows-package
-          test -f signed-windows/signed/fourd.dll
-          cp signed-windows/signed/fourd.dll windows-package/bin/fourd.dll
+          SIGNED_DLL=$(find signed-windows -path '*/signed/fourd.dll' -type f -print -quit)
+          test -n "$SIGNED_DLL"
+          cp "$SIGNED_DLL" windows-package/bin/fourd.dll
           rm "$ZIP"
           (cd windows-package && zip -qr "../$ZIP" .)
       - name: Checksums
@@ -306,4 +307,4 @@ jobs:
           fi
           gh release create "$TAG" release-assets/* \
             --title "lib4d_sql $VERSION" \
-            --notes "Signed lib4d_sql $VERSION release. See CHANGELOG.md for details."
+            --notes "Signed lib4d_sql $VERSION release. See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) and the [documentation](https://miyako.github.io/SQLlib_4D/)."
