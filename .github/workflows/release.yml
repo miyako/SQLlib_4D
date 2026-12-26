@@ -171,7 +171,8 @@ jobs:
           cmake --install build --config Release
           $vcpkgBin = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed/x64-windows/bin"
           if (Test-Path $vcpkgBin) {
-            Get-ChildItem $vcpkgBin -Filter "*.dll" | Copy-Item -Destination install/bin
+            Get-ChildItem $vcpkgBin -Filter "libssl*.dll" | Copy-Item -Destination install/bin
+            Get-ChildItem $vcpkgBin -Filter "libcrypto*.dll" | Copy-Item -Destination install/bin
           }
       - name: Package
         shell: pwsh
@@ -238,8 +239,8 @@ jobs:
           test -n "$ZIP"
           mkdir -p windows-package
           unzip -q "$ZIP" -d windows-package
-          test -f signed-windows/fourd.dll
-          cp signed-windows/fourd.dll windows-package/bin/fourd.dll
+          test -f signed-windows/signed/fourd.dll
+          cp signed-windows/signed/fourd.dll windows-package/bin/fourd.dll
           rm "$ZIP"
           (cd windows-package && zip -qr "../$ZIP" .)
       - name: Checksums
