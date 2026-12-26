@@ -85,14 +85,18 @@ pkg-config --cflags --libs fourd
 - Shared and static libraries have distinct output names on Windows:
   `fourd.dll` plus `fourd.lib` for the import library, and
   `fourd_static.lib` for the static archive.
-- `fourd.dll` depends on the OpenSSL runtime DLLs used at build time. Include
-  those DLLs when distributing a binary package.
+- When OpenSSL is linked dynamically, `fourd.dll` depends on the OpenSSL
+  runtime DLLs used at build time. Include those DLLs when distributing a
+  binary package. The release workflow uses vcpkg's default static OpenSSL
+  triplet and copies any runtime DLLs that are present.
 
-Example:
+The recommended setup uses vcpkg, which supplies the OpenSSL headers, import
+libraries and toolchain file in one step:
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-  -DCMAKE_PREFIX_PATH="C:/Program Files/OpenSSL-Win64"
+vcpkg install openssl:x64-windows
+cmake -S . -B build -A x64 `
+  -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
 cmake --build build --config Release
 ```
 

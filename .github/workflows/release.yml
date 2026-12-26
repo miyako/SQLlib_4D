@@ -148,27 +148,29 @@ jobs:
 
   windows-package:
     needs: authorize
-    runs-on: windows-latest
+    runs-on: windows-2022
     outputs:
       artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
       artifact-digest: ${{ steps.unsigned.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v4
       - name: Install OpenSSL
-        run: choco install openssl --no-progress -y
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install openssl:x64-windows
       - name: Configure, build and test
         shell: pwsh
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-            -DCMAKE_PREFIX_PATH="C:/Program Files/OpenSSL-Win64" `
-            -DOPENSSL_ROOT_DIR="C:/Program Files/OpenSSL-Win64" `
+          cmake -S . -B build -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
             -DCMAKE_INSTALL_PREFIX="$PWD/install"
           cmake --build build --config Release --parallel
           ctest --test-dir build -C Release --output-on-failure
           cmake --install build --config Release
-          $openssl = "C:/Program Files/OpenSSL-Win64"
-          Get-ChildItem "$openssl/bin/libssl-*.dll", "$openssl/bin/libcrypto-*.dll" |
-            Copy-Item -Destination install/bin
+          $vcpkgBin = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed/x64-windows/bin"
+          if (Test-Path $vcpkgBin) {
+            Get-ChildItem $vcpkgBin -Filter "*.dll" | Copy-Item -Destination install/bin
+          }
       - name: Package
         shell: pwsh
         run: |
