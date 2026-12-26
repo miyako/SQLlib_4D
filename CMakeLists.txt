@@ -190,3 +190,10 @@ endif()
 configure_file(cmake/fourd.pc.in ${CMAKE_CURRENT_BINARY_DIR}/fourd.pc @ONLY)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/fourd.pc
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+
+install(FILES README.md CHANGELOG.md LICENSE
+  DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES lib4d_sql/LICENSE lib4d_sql/CREDITS
+  DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(DIRECTORY lib4d_sql/licenses/
+  DESTINATION ${CMAKE_INSTALL_DOCDIR}/licenses)
