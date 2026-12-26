@@ -33,9 +33,7 @@ jobs:
 
   macos:
     needs: authorize
-    # Temporary self-hosted runner label for this repository.
-    # Restore to macos-latest after the release completes.
-    runs-on: [self-hosted, sql4d-mac]
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Build universal OpenSSL
