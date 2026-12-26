@@ -156,3 +156,5 @@ The library is available under the same choice of licences as the original
 project: PHP 3.0.1, Apache 2.0, LGPL 3.0, GPL 3.0 or BSD. See
 [lib4d_sql/LICENSE](lib4d_sql/LICENSE) and [lib4d_sql/licenses](lib4d_sql/licenses).
 Documentation is Creative Commons. The base64 helper retains its PHP licence.
+OpenSSL is used for TLS and is licensed under Apache 2.0; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
