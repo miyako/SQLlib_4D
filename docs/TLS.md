@@ -21,8 +21,13 @@ connection is opened; 4D's SQL server does not use STARTTLS.
 
 `tls_ca_file` points at a PEM bundle. If it is `NULL`, the platform's default
 trust store is used. `tls_cert_file` and `tls_key_file` add a client
-certificate. `tls_hostname` overrides the host used for SNI and host-name
-verification, which is useful when connecting to an IP address.
+certificate; without `tls_key_file`, the key is read from `tls_cert_file`.
+`tls_hostname` overrides the host used for SNI and host-name verification, which
+is useful when connecting to an IP address.
+
+An IPv4 or IPv6 address, whether it is the host or `tls_hostname`, is verified
+against the `IP` entries of the certificate's `subjectAltName`, not against its
+`DNS` entries or common name.
 
 ```c
 FOURD_OPTIONS options;

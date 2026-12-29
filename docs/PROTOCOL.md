@@ -41,12 +41,17 @@ Headers include:
 ```
 USER-NAME-BASE64: <base64 UTF-8 user name>
 USER-PASSWORD-BASE64: <base64 UTF-8 password>
+PREFERRED-IMAGE-TYPES:
 REPLY-WITH-BASE64-TEXT: Y
 PROTOCOL-VERSION: 13.0
 ```
 
 Credentials are encoded with standard Base64. The protocol version can be
 overridden through `FOURD_OPTIONS.protocol_version`.
+
+`PREFERRED-IMAGE-TYPES` is a space-separated list such as `png jpg`. 4D returns
+`NULL` for a picture that is stored in none of them. With an empty list, which is
+what the library sends, pictures come in the format they are stored in.
 
 ## EXECUTE-STATEMENT
 
@@ -105,6 +110,34 @@ ordinary read-only results, concatenate the encoded cells:
 2. A non-NULL value is encoded according to its wire type.
 
 All fixed-width integers are little-endian.
+
+A byte `0xFF` in place of a row or cell means that the server could not go on,
+for instance because a record failed to load. An `int32` error code (such as
+1220) follows and ends the reply, whatever `Row-Count-Sent` promised. The next
+request can be sent as usual.
+
+### Several statements
+
+A query may hold several statements separated by `;`. The header then describes
+all of them, for instance for `INSERT ...; SELECT ID, name ...`:
+
+```
+Command-Count: 2
+Result-Type: Update-Count Result-Set
+Column-Count: 1 2
+Row-Count: 1 3
+Column-Types: VK_LONG8 VK_LONG VK_STRING
+Column-Updateability: Y Y
+Row-Count-Sent: 1
+```
+
+`Column-Updateability` skips the update counts. Only the rows of the last
+statement follow, but `Row-Count-Sent` is derived from the first one:
+
+- If the last statement has more rows, the others are had with `FETCH-RESULT`.
+- If it has fewer, its rows are followed by `0xFF` and the code 1001.
+- If it is an update count, that is repeated `Row-Count-Sent` times, which may
+  be zero. The count is unknown in that case.
 
 ### Cell encodings
 

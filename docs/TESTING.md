@@ -17,6 +17,13 @@ The unit suite needs no server. It covers type-token mapping, exact matching
 of `VK_LONG`/`VK_LONG8`, result-type parsing, UTF-16LE conversion and error
 state initialisation.
 
+The `protocol` test runs the client against a small server inside the test, which
+plays back what 4D sends. It covers failing rows, closing of statements, queries
+with several statements, timeouts and TLS verification.
+`build/fourd_test_protocol several_statements` runs a single test. The `symbols`
+test checks with `nm` that the libraries define no global names but their own.
+A new public function has to be added to `lib4d_sql/exports.txt`.
+
 ## Live integration tests
 
 The live suite connects to a real 4D SQL server and exercises:
@@ -29,6 +36,7 @@ The live suite connects to a real 4D SQL server and exercises:
 - BLOB round trips;
 - timestamp, boolean, integer, real and string parameters;
 - rejection of IMAGE and object parameter bindings;
+- a record that fails to load, and queries with several statements;
 - optional TLS handshake and `fourd_is_tls_active()`.
 
 Start a 4D database with the fixture schema, enable SQL access and start its

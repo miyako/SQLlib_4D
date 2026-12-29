@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(SQLlib_4D VERSION 2.0.0 LANGUAGES C)
+project(SQLlib_4D VERSION 2.0.1 LANGUAGES C)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -71,6 +71,28 @@ if(FOURD_BUILD_SHARED)
   )
   if(WIN32)
     target_compile_definitions(fourd PRIVATE FOURD_SHARED)
+  else()
+    # Hidden visibility does not reach the objects of a static OpenSSL.
+    file(STRINGS lib4d_sql/exports.txt FOURD_EXPORTS)
+    set_property(DIRECTORY APPEND PROPERTY
+      CMAKE_CONFIGURE_DEPENDS lib4d_sql/exports.txt)
+    if(APPLE)
+      list(TRANSFORM FOURD_EXPORTS PREPEND "_")
+      list(JOIN FOURD_EXPORTS "\n" FOURD_EXPORTS)
+      set(FOURD_EXPORT_FILE ${CMAKE_CURRENT_BINARY_DIR}/fourd.exp)
+      file(CONFIGURE OUTPUT ${FOURD_EXPORT_FILE} CONTENT "@FOURD_EXPORTS@\n" @ONLY)
+      target_link_options(fourd PRIVATE
+        "LINKER:-exported_symbols_list,${FOURD_EXPORT_FILE}")
+    else()
+      list(JOIN FOURD_EXPORTS "$<SEMICOLON> " FOURD_EXPORTS)
+      string(REPLACE "$<SEMICOLON>" "\;" FOURD_EXPORTS "${FOURD_EXPORTS}")
+      set(FOURD_EXPORT_FILE ${CMAKE_CURRENT_BINARY_DIR}/fourd.map)
+      file(CONFIGURE OUTPUT ${FOURD_EXPORT_FILE}
+        CONTENT "{ global: @FOURD_EXPORTS@\; local: *\; }\;\n" @ONLY)
+      target_link_options(fourd PRIVATE
+        "LINKER:--version-script=${FOURD_EXPORT_FILE}")
+    endif()
+    set_property(TARGET fourd APPEND PROPERTY LINK_DEPENDS ${FOURD_EXPORT_FILE})
   endif()
   fourd_configure_target(fourd)
   if(FOURD_WITH_TLS)
@@ -112,6 +134,30 @@ if(FOURD_BUILD_TESTS)
       target_link_libraries(fourd_test_units PRIVATE fourd)
     endif()
     add_test(NAME units COMMAND fourd_test_units)
+
+    # Talks to a fake server inside the test; needs the internal functions.
+    if(FOURD_BUILD_STATIC)
+      find_package(Threads REQUIRED)
+      add_executable(fourd_test_protocol tests/test_protocol.c)
+      target_include_directories(fourd_test_protocol PRIVATE lib4d_sql)
+      target_link_libraries(fourd_test_protocol PRIVATE
+        fourd_static Threads::Threads)
+      if(FOURD_WITH_TLS)
+        target_compile_definitions(fourd_test_protocol PRIVATE FOURD_WITH_TLS)
+      endif()
+      add_test(NAME protocol COMMAND fourd_test_protocol)
+      set_tests_properties(protocol PROPERTIES TIMEOUT 60)
+    endif()
+
+    if(NOT WIN32 AND CMAKE_NM AND FOURD_BUILD_STATIC AND FOURD_BUILD_SHARED)
+      add_test(NAME symbols COMMAND ${CMAKE_COMMAND}
+        -DNM=${CMAKE_NM}
+        -DSHARED=$<TARGET_FILE:fourd>
+        -DSTATIC=$<TARGET_FILE:fourd_static>
+        -DELF=$<NOT:$<BOOL:${APPLE}>>
+        -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_symbols.cmake)
+    endif()
 
     if(FOURD_ENABLE_LIVE_TESTS)
       add_executable(fourd_test_live tests/test_live.c)

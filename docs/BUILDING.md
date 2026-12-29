@@ -22,7 +22,7 @@ The default configuration builds:
 
 - `fourd` — shared library (`libfourd.so`, `libfourd.dylib` or `fourd.dll`);
 - `fourd_static` — static library;
-- `fourd_test_units` — unit test executable;
+- `fourd_test_units`, `fourd_test_protocol` — test executables;
 - `fourd_example_query`, `fourd_example_params` — examples.
 
 ## Options

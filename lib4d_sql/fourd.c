@@ -26,6 +26,18 @@ static char *fourd_strdup_local(const char *s)
     return copy;
 }
 
+/* Replace an owned string with a copy of `value`, which may be NULL. */
+static int fourd_replace_string(char **slot, const char *value)
+{
+    char *copy = fourd_strdup_local(value);
+
+    if (value != NULL && copy == NULL)
+        return 1;
+    free(*slot);
+    *slot = copy;
+    return 0;
+}
+
 const char *fourd_library_version(void)
 {
     return FOURD_VERSION_STRING;
@@ -104,7 +116,7 @@ int fourd_connect_ex(FOURD *cnx, const char *host, const char *user,
 {
     FOURD_INTERNAL *impl;
     FOURD_OPTIONS defaults;
-    char *host_copy;
+    const char *tls_hostname;
     int status;
 
     if (cnx == NULL || !cnx->init || cnx->internal == NULL) {
@@ -136,22 +148,25 @@ int fourd_connect_ex(FOURD *cnx, const char *host, const char *user,
     if (port == 0)
         port = FOURD_DEFAULT_PORT;
 
-    host_copy = fourd_strdup_local(host);
-    if (host_copy == NULL) {
+    tls_hostname = impl->options.tls_hostname;
+    if (tls_hostname != NULL && tls_hostname[0] == '\0')
+        tls_hostname = NULL;
+    status = fourd_replace_string(&impl->host, host) ||
+             fourd_replace_string(&impl->tls_hostname, tls_hostname) ||
+             fourd_replace_string(&impl->tls_ca_file,
+                                  impl->options.tls_ca_file) ||
+             fourd_replace_string(&impl->tls_cert_file,
+                                  impl->options.tls_cert_file) ||
+             fourd_replace_string(&impl->tls_key_file,
+                                  impl->options.tls_key_file);
+    /* The caller's strings are only borrowed for the duration of this call. */
+    impl->options.tls_hostname = impl->tls_hostname;
+    impl->options.tls_ca_file = impl->tls_ca_file;
+    impl->options.tls_cert_file = impl->tls_cert_file;
+    impl->options.tls_key_file = impl->tls_key_file;
+    if (status != 0) {
         fourd_set_error(cnx, -1, "out of memory");
         return FOURD_ERROR;
-    }
-    free(impl->host);
-    impl->host = host_copy;
-    free(impl->tls_hostname);
-    impl->tls_hostname = NULL;
-    if (options != NULL && options->tls_hostname != NULL &&
-        options->tls_hostname[0] != '\0') {
-        impl->tls_hostname = fourd_strdup_local(options->tls_hostname);
-        if (impl->tls_hostname == NULL) {
-            fourd_set_error(cnx, -1, "out of memory");
-            return FOURD_ERROR;
-        }
     }
     impl->port = port;
     impl->command_id = 0;
@@ -228,8 +243,16 @@ void fourd_free(FOURD *cnx)
         (void)fourd_close(cnx);
         impl = (FOURD_INTERNAL *)cnx->internal;
         if (impl != NULL) {
+            FOURD_LIVE_RESULT *live;
+
+            /* The caller may still read and free these. */
+            for (live = impl->results; live != NULL; live = live->next)
+                live->result.cnx = NULL;
             free(impl->host);
             free(impl->tls_hostname);
+            free(impl->tls_ca_file);
+            free(impl->tls_cert_file);
+            free(impl->tls_key_file);
             free(impl->rx);
             free(impl);
             cnx->internal = NULL;
@@ -255,6 +278,7 @@ int fourd_exec(FOURD *cnx, const char *query)
     status = fourd_protocol_query(cnx, query, 0, NULL, &result);
     if (status != FOURD_OK)
         fourd_set_error(cnx, result.error_code, result.error_string);
+    fourd_release_statement(cnx, result.id_statement);
     fourd_result_clear_data(&result);
     fourd_result_clear_columns(&result);
     return status;
@@ -310,6 +334,21 @@ static FOURD_ELEMENT *fourd_current_element(FOURD_RESULT *res,
     return &res->elmt[(size_t)local_row * res->row_type.nbColumn + numCol];
 }
 
+static FOURD_RESULT *fourd_result_new(FOURD *cnx)
+{
+    FOURD_INTERNAL *impl = fourd_internal(cnx);
+    FOURD_LIVE_RESULT *live;
+
+    live = (FOURD_LIVE_RESULT *)calloc(1, sizeof(*live));
+    if (live == NULL)
+        return NULL;
+    live->result.cnx = cnx;
+    live->result.numRow = -1;
+    live->next = impl->results;
+    impl->results = live;
+    return &live->result;
+}
+
 FOURD_RESULT *fourd_query(FOURD *cnx, const char *query)
 {
     FOURD_RESULT *result;
@@ -319,13 +358,11 @@ FOURD_RESULT *fourd_query(FOURD *cnx, const char *query)
             fourd_set_error(cnx, -1, "not connected or empty query");
         return NULL;
     }
-    result = (FOURD_RESULT *)calloc(1, sizeof(*result));
+    result = fourd_result_new(cnx);
     if (result == NULL) {
         fourd_set_error(cnx, -1, "out of memory");
         return NULL;
     }
-    result->cnx = cnx;
-    result->numRow = -1;
     if (fourd_protocol_query(cnx, query, 0, NULL, result) != FOURD_OK) {
         fourd_set_error(cnx, result->error_code, result->error_string);
         fourd_free_result(result);
@@ -340,16 +377,31 @@ int fourd_close_statement(FOURD_RESULT *res)
 
     if (res == NULL || res->cnx == NULL)
         return FOURD_ERROR;
+    if (res->id_statement == 0)
+        return FOURD_OK; /* already closed */
     status = fourd_protocol_close_statement(res->cnx, res->id_statement);
-    if (status == FOURD_OK)
+    if (status == FOURD_OK || res->cnx->error_code == 3005) /* unknown ID */
         res->id_statement = 0;
     return status;
 }
 
 void fourd_free_result(FOURD_RESULT *res)
 {
+    FOURD_INTERNAL *impl;
+    FOURD_LIVE_RESULT **link;
+
     if (res == NULL)
         return;
+    impl = fourd_internal(res->cnx); /* NULL once the connection is freed */
+    if (impl != NULL) {
+        for (link = &impl->results; *link != NULL; link = &(*link)->next) {
+            if (&(*link)->result == res) {
+                *link = (*link)->next;
+                fourd_release_statement(res->cnx, res->id_statement);
+                break;
+            }
+        }
+    }
     fourd_result_clear_data(res);
     fourd_result_clear_columns(res);
     res->header[0] = '\0';
@@ -367,7 +419,7 @@ int fourd_next_row(FOURD_RESULT *res)
     unsigned int next;
     FOURD_INTERNAL *impl;
 
-    if (res == NULL || res->cnx == NULL)
+    if (res == NULL)
         return -1;
     next = (unsigned int)(res->numRow + 1);
     if (next >= res->row_count)
@@ -379,6 +431,8 @@ int fourd_next_row(FOURD_RESULT *res)
         unsigned int last;
         unsigned int page = FOURD_DEFAULT_FETCH_PAGE_SIZE;
 
+        if (res->cnx == NULL)
+            return -1; /* the connection was freed */
         impl = (FOURD_INTERNAL *)res->cnx->internal;
         if (impl != NULL && impl->options.fetch_page_size != 0)
             page = impl->options.fetch_page_size;
@@ -790,13 +844,11 @@ FOURD_RESULT *fourd_exec_statement(FOURD_STATEMENT *state)
 
     if (state == NULL || state->cnx == NULL || !state->cnx->connected)
         return NULL;
-    result = (FOURD_RESULT *)calloc(1, sizeof(*result));
+    result = fourd_result_new(state->cnx);
     if (result == NULL) {
         fourd_set_error(state->cnx, -1, "out of memory");
         return NULL;
     }
-    result->cnx = state->cnx;
-    result->numRow = -1;
     if (fourd_protocol_query(state->cnx, state->query, state->nb_element,
                              state->elmt, result) != FOURD_OK) {
         fourd_set_error(state->cnx, result->error_code,

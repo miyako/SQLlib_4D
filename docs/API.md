@@ -45,8 +45,10 @@ options.tls_ca_file = "ca.pem";
 
 `fourd_options_init()` sets all fields to zero, which selects the documented
 defaults. The strings in `FOURD_OPTIONS` are borrowed for the duration of the
-connect call; the library copies the host name and protocol version it needs
-for the connection.
+connect call; the library copies them.
+
+`connect_timeout_ms` limits each step of connecting: opening the socket, the
+TLS handshake and the reply to the login. It does not apply to queries.
 
 ### TLS modes
 
@@ -61,7 +63,7 @@ for the connection.
 `tls_hostname` overrides the name used for SNI and host-name verification.
 This is useful when connecting to an IP address whose certificate names a
 DNS host. `tls_cert_file` and `tls_key_file` configure an optional client
-certificate.
+certificate; without `tls_key_file`, the key is read from `tls_cert_file`.
 
 `fourd_is_tls_active(cnx)` returns non-zero once TLS has been negotiated.
 
@@ -92,6 +94,13 @@ FOURD_RESULT *fourd_query(FOURD *cnx, const char *query);
 `fourd_query()` executes a statement and returns a result set. It returns
 `NULL` on failure and fills the connection error state. Close the result with
 `fourd_free_result()`; the prepared statement behind it is closed automatically.
+This sends a request to the server, so a result must not be freed while another
+thread uses its connection. `fourd_close_statement()` closes the statement
+earlier; the rows received so far can still be read.
+
+If the query holds several statements separated by `;`, 4D runs all of them and
+the result is that of the last one. Do not rely on an error in one of them:
+4D 21.2 was seen to crash when one of several statements is invalid.
 
 For statements without a result set, `fourd_exec()` returns after the server
 confirms the command and stores the affected row count:
@@ -224,7 +233,7 @@ The full set of wire types is accepted, with these 4D-specific rules:
 
 | Constant | Value / meaning |
 | --- | --- |
-| `FOURD_VERSION_STRING` | `"2.0.0"` |
+| `FOURD_VERSION_STRING` | `"2.0.1"` |
 | `FOURD_DEFAULT_PORT` | `19812` |
 | `FOURD_DEFAULT_CONNECT_TIMEOUT_MS` | `15000` |
 | `FOURD_DEFAULT_FETCH_PAGE_SIZE` | `100` |
@@ -242,6 +251,8 @@ The full set of wire types is accepted, with these 4D-specific rules:
 - A `FOURD` is owned by the caller and released with `fourd_free()`.
 - A `FOURD_RESULT` returned by `fourd_query()` or `fourd_exec_statement()` is
   owned by the caller and released with `fourd_free_result()`.
+- A result can be read and freed after its connection was closed or freed; only
+  the rows received until then are available.
 - A `FOURD_STATEMENT` returned by `fourd_prepare_statement()` is owned by the
   caller and released with `fourd_free_statement()`.
 - `fourd_free_statement()` may be called while a result from that statement
