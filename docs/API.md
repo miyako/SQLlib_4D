@@ -233,7 +233,7 @@ The full set of wire types is accepted, with these 4D-specific rules:
 
 | Constant | Value / meaning |
 | --- | --- |
-| `FOURD_VERSION_STRING` | `"2.0.1"` |
+| `FOURD_VERSION_STRING` | `"2.0.2"` |
 | `FOURD_DEFAULT_PORT` | `19812` |
 | `FOURD_DEFAULT_CONNECT_TIMEOUT_MS` | `15000` |
 | `FOURD_DEFAULT_FETCH_PAGE_SIZE` | `100` |

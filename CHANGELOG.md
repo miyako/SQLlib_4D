@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 2.0.2 — 2026-12-30
+
+The API and ABI are those of 2.0.0: replacing the library is enough.
 
 ### Fixed
 

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(SQLlib_4D VERSION 2.0.1 LANGUAGES C)
+project(SQLlib_4D VERSION 2.0.2 LANGUAGES C)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
