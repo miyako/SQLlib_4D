@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Connecting wrote past the end of an `fd_set` on the stack when the process had
+  1024 or more files open (macOS and Linux). The library now uses `poll`.
+- On Windows a refused connection was only reported after `connect_timeout_ms`.
+
 ## 2.0.1 — 2026-12-29
 
 A bug-fix release. The API and ABI are those of 2.0.0: replacing the library is
