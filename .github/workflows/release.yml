@@ -6,7 +6,7 @@ on:
       version:
         description: Version to release (without a leading v)
         required: true
-        default: 2.0.1
+        default: 2.0.2
         type: string
       replace_existing_release:
         description: Delete an existing release and tag for this version first
