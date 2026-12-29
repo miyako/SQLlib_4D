@@ -10,6 +10,7 @@
 #ifdef FOURD_WITH_TLS
 #  include <openssl/ssl.h>
 #  include <openssl/err.h>
+#  include <openssl/asn1.h>
 #  include <openssl/x509v3.h>
 #endif
 
@@ -19,6 +20,7 @@
 #  include <windows.h>
 #  define FOURD_SOCKET_ERROR_FN() WSAGetLastError()
 #  define FOURD_WOULDBLOCK(e) ((e) == WSAEWOULDBLOCK || (e) == WSAEINPROGRESS)
+#  define FOURD_TIMED_OUT(e) ((e) == WSAETIMEDOUT || (e) == WSAEWOULDBLOCK)
 #else
 #  include <fcntl.h>
 #  include <sys/select.h>
@@ -26,6 +28,7 @@
 #  include <netinet/tcp.h>
 #  define FOURD_SOCKET_ERROR_FN() errno
 #  define FOURD_WOULDBLOCK(e) ((e) == EINPROGRESS || (e) == EWOULDBLOCK)
+#  define FOURD_TIMED_OUT(e) ((e) == EAGAIN || (e) == EWOULDBLOCK)
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -34,7 +37,13 @@
 static void fourd_socket_error_message(char *buffer, size_t size)
 {
     int code = FOURD_SOCKET_ERROR_FN();
+
+    if (FOURD_TIMED_OUT(code)) {
+        snprintf(buffer, size, "timed out waiting for the server");
+        return;
+    }
 #if defined(_WIN32)
+    buffer[0] = '\0';
     FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                    NULL, (DWORD)code, 0, buffer, (DWORD)size, NULL);
 #else
@@ -62,11 +71,12 @@ static int fourd_socket_set_nonblocking(SOCKET fd, int nonblocking)
 #endif
 }
 
-
-static int fourd_socket_set_timeouts(SOCKET fd, unsigned int milliseconds)
+int fourd_socket_set_timeouts(FOURD *cnx, unsigned int milliseconds)
 {
+    SOCKET fd = cnx->socket;
 #if defined(_WIN32)
     DWORD timeout = (DWORD)milliseconds;
+
     return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout,
                       sizeof(timeout)) == 0 &&
                    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO,
@@ -84,6 +94,19 @@ static int fourd_socket_set_timeouts(SOCKET fd, unsigned int milliseconds)
                               sizeof(timeout)) == 0
                ? 0
                : 1;
+#endif
+}
+
+int fourd_socket_peer_is_gone(FOURD *cnx)
+{
+#if defined(_WIN32)
+    (void)cnx;
+    return 0;
+#else
+    char byte;
+    ssize_t n = recv(cnx->socket, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+
+    return n == 0 || (n < 0 && !FOURD_TIMED_OUT(errno) && errno != EINTR);
 #endif
 }
 
@@ -215,9 +238,22 @@ int fourd_socket_connect(FOURD *cnx, const char *host, unsigned int port,
 
 void fourd_socket_disconnect(FOURD *cnx)
 {
+    FOURD_INTERNAL *impl = fourd_internal(cnx);
+
     if (cnx == NULL)
         return;
     fourd_tls_stop(cnx);
+    if (impl != NULL) {
+        FOURD_LIVE_RESULT *live;
+
+        /* Neither the unread bytes nor the statements of this session mean
+         * anything to the next one. */
+        impl->rx_pos = 0;
+        impl->rx_len = 0;
+        impl->out_of_step = 0;
+        for (live = impl->results; live != NULL; live = live->next)
+            live->result.id_statement = 0;
+    }
     if (cnx->socket != INVALID_SOCKET) {
         closesocket(cnx->socket);
         cnx->socket = INVALID_SOCKET;
@@ -251,6 +287,49 @@ void fourd_tls_stop(FOURD *cnx)
 #endif
     cnx->tls_active = 0;
 }
+
+#ifdef FOURD_WITH_TLS
+/* Announce the server's name and, if asked, verify it.  Certificates list IP
+ * addresses apart from host names, and SNI is for host names only. */
+static int fourd_tls_set_name(SSL *ssl, const char *name, int verify)
+{
+    X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+    char address[64];
+    ASN1_OCTET_STRING *ip;
+    size_t length;
+
+    if (name == NULL)
+        return verify;
+    /* fe80::1%en0: the zone is local to this machine */
+    length = strchr(name, ':') != NULL ? strcspn(name, "%") : strlen(name);
+    if (length < sizeof(address)) {
+        memcpy(address, name, length);
+        address[length] = '\0';
+        ip = a2i_IPADDRESS(address);
+        if (ip != NULL) {
+            ASN1_OCTET_STRING_free(ip);
+            return verify &&
+                   X509_VERIFY_PARAM_set1_ip_asc(param, address) != 1;
+        }
+        ERR_clear_error();
+    }
+    if (SSL_set_tlsext_host_name(ssl, name) != 1)
+        return 1;
+    return verify && X509_VERIFY_PARAM_set1_host(param, name, 0) != 1;
+}
+
+static void fourd_tls_error_message(SSL *ssl, int result, char *buffer,
+                                    size_t size)
+{
+    int reason = SSL_get_error(ssl, result);
+
+    /* The socket is a blocking one: it only gives up after a timeout. */
+    if (reason == SSL_ERROR_WANT_READ || reason == SSL_ERROR_WANT_WRITE)
+        snprintf(buffer, size, "timed out waiting for the server");
+    else
+        ERR_error_string_n(ERR_get_error(), buffer, size);
+}
+#endif
 
 int fourd_tls_start(FOURD *cnx, FOURD_TLS_MODE mode)
 {
@@ -317,12 +396,29 @@ int fourd_tls_start(FOURD *cnx, FOURD_TLS_MODE mode)
         }
 
         if (impl->options.tls_cert_file != NULL) {
-            if (SSL_CTX_use_certificate_chain_file(
-                    ctx, impl->options.tls_cert_file) != 1 ||
-                SSL_CTX_use_PrivateKey_file(ctx, impl->options.tls_key_file,
-                                            SSL_FILETYPE_PEM) != 1 ||
-                SSL_CTX_check_private_key(ctx) != 1) {
-                fourd_set_error(cnx, -1, "cannot load client certificate/key");
+            /* Without a key file, the key is expected next to the
+             * certificate in the same PEM. */
+            const char *cert_file = impl->options.tls_cert_file;
+            const char *key_file = impl->options.tls_key_file != NULL
+                                       ? impl->options.tls_key_file
+                                       : cert_file;
+            const char *problem = NULL;
+            const char *file = cert_file;
+
+            if (SSL_CTX_use_certificate_chain_file(ctx, cert_file) != 1)
+                problem = "cannot load client certificate";
+            else if (SSL_CTX_use_PrivateKey_file(ctx, key_file,
+                                                 SSL_FILETYPE_PEM) != 1) {
+                problem = impl->options.tls_key_file != NULL
+                              ? "cannot load client certificate key"
+                              : "no tls_key_file, and no usable key in "
+                                "client certificate";
+                file = key_file;
+            } else if (SSL_CTX_check_private_key(ctx) != 1)
+                problem = "client certificate does not match key";
+            if (problem != NULL) {
+                fourd_set_errorf(cnx, -1, "%s %s", problem, file);
+                ERR_clear_error();
                 SSL_CTX_free(ctx);
                 return FOURD_ERROR;
             }
@@ -341,15 +437,15 @@ int fourd_tls_start(FOURD *cnx, FOURD_TLS_MODE mode)
             const char *tls_name =
                 impl->tls_hostname != NULL ? impl->tls_hostname : impl->host;
 
-            if (tls_name != NULL) {
-                SSL_set_tlsext_host_name(ssl, tls_name);
-                if (mode == FOURD_TLS_VERIFY_FULL) {
-                    X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
-                    X509_VERIFY_PARAM_set1_host(param, tls_name, 0);
-                }
+            if (fourd_tls_set_name(ssl, tls_name,
+                                   mode == FOURD_TLS_VERIFY_FULL) != 0) {
+                fourd_set_error(cnx, -1, "cannot set the TLS host name");
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                return FOURD_ERROR;
             }
         }
-        fourd_socket_set_timeouts(cnx->socket, handshake_ms);
+        fourd_socket_set_timeouts(cnx, handshake_ms);
         if (SSL_connect(ssl) != 1) {
             unsigned long err = ERR_get_error();
             char text[256] = "";
@@ -375,7 +471,7 @@ int fourd_tls_start(FOURD *cnx, FOURD_TLS_MODE mode)
 
         /* The protocol itself is request/response and idle connections are
          * allowed to wait for as long as the user wants. */
-        fourd_socket_set_timeouts(cnx->socket, 0);
+        fourd_socket_set_timeouts(cnx, 0);
         impl->tls = ssl;
         impl->tls_ctx = ctx;
         cnx->tls_active = 1;
@@ -407,10 +503,9 @@ static int fourd_io_raw_read(FOURD *cnx, unsigned char *data, size_t len,
             return FOURD_OK;
         }
         {
-            unsigned long err = ERR_get_error();
             char text[256] = "";
 
-            ERR_error_string_n(err, text, sizeof(text));
+            fourd_tls_error_message((SSL *)impl->tls, n, text, sizeof(text));
             fourd_set_errorf(cnx, -1, "TLS read failed: %s", text);
         }
         return FOURD_ERROR;
@@ -449,6 +544,8 @@ int fourd_io_write(FOURD *cnx, const void *data, size_t len)
     while (len > 0) {
         int amount = len > (size_t)INT_MAX ? INT_MAX : (int)len;
         int n;
+
+        impl->out_of_step = 1; /* until a reply has been read */
 
 #ifdef FOURD_WITH_TLS
         if (cnx->tls_active && impl->tls != NULL) {

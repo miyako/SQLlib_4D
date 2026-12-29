@@ -4,7 +4,7 @@ title: lib4d_sql
 ---
 
 <div class="hero">
-  <span class="tag">SQLlib_4D &middot; version 2.0.0</span>
+  <span class="tag">SQLlib_4D &middot; version 2.0.1</span>
   <h1>Talk to 4D SQL from C.</h1>
   <p>A small, portable client for the 4D SQL server wire protocol. Typed values,
   prepared statements, pagination and TLS &mdash; without a heavy dependency

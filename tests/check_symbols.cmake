@@ -1,0 +1,57 @@
+# The shared library exports the public API and nothing else, and everything
+# else in the static one starts with fourd_, so that neither can clash with
+# another library in the same process.
+cmake_minimum_required(VERSION 3.20)
+
+file(STRINGS "${SOURCE}/lib4d_sql/exports.txt" exports)
+file(READ "${SOURCE}/lib4d_sql/fourd.h" header)
+string(REGEX REPLACE "#[^\n]*" "" header "${header}") # its own definition
+string(REGEX MATCHALL "FOURD_API[ \n][^;(]*\\(" declarations "${header}")
+set(declared)
+foreach(declaration IN LISTS declarations)
+  string(REGEX REPLACE ".*[ \n*]([A-Za-z0-9_]+)\\($" "\\1" name "${declaration}")
+  list(APPEND declared ${name})
+endforeach()
+list(SORT exports)
+list(SORT declared)
+if(NOT exports STREQUAL declared)
+  message(FATAL_ERROR "exports.txt and fourd.h differ:\n${exports}\n${declared}")
+endif()
+
+function(defined_symbols out file)
+  execute_process(COMMAND ${NM} -g --defined-only ${ARGN} "${file}"
+    OUTPUT_VARIABLE text COMMAND_ERROR_IS_FATAL ANY)
+  string(REGEX MATCHALL "[0-9a-f]+ [A-TV-Z] [^\n]+" lines "${text}")
+  set(names)
+  foreach(line IN LISTS lines)
+    string(REGEX REPLACE "^[0-9a-f]+ [A-Z] " "" name "${line}")
+    if(NOT ELF)
+      string(REGEX REPLACE "^_" "" name "${name}")
+    endif()
+    if(NOT name MATCHES "^(__|asan_)") # compiler instrumentation
+      list(APPEND names ${name})
+    endif()
+  endforeach()
+  list(SORT names)
+  list(REMOVE_DUPLICATES names)
+  set(${out} "${names}" PARENT_SCOPE)
+endfunction()
+
+if(ELF)
+  defined_symbols(shared "${SHARED}" -D)
+else()
+  defined_symbols(shared "${SHARED}")
+endif()
+if(NOT shared STREQUAL exports)
+  message(FATAL_ERROR "the shared library exports:\n${shared}\ninstead of:\n${exports}")
+endif()
+
+defined_symbols(static "${STATIC}")
+list(REMOVE_ITEM static ${exports})
+if(NOT static)
+  message(FATAL_ERROR "no internal symbols found; is ${NM} working?")
+endif()
+list(FILTER static EXCLUDE REGEX "^fourd_")
+if(static)
+  message(FATAL_ERROR "generic global names in the static library: ${static}")
+endif()

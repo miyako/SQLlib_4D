@@ -369,6 +369,74 @@ static void test_unsupported_binding(FOURD *cnx)
           "unsupported binding error message");
 }
 
+/* A record that was read and then rolled back while it is the first one of its
+ * table: 4D counts it, but cannot send it. */
+static void test_failed_record(FOURD *cnx)
+{
+    FOURD_RESULT *result;
+
+    fourd_exec(cnx, "DROP TABLE IF EXISTS lib4d_sql_rows");
+    REQUIRE(fourd_exec(cnx, "CREATE TABLE lib4d_sql_rows (id INT32)") ==
+                FOURD_OK,
+            "create table");
+    fourd_exec(cnx, "START TRANSACTION");
+    fourd_exec(cnx, "INSERT INTO lib4d_sql_rows (id) VALUES (1)");
+    fourd_free_result(fourd_query(cnx, "SELECT * FROM lib4d_sql_rows"));
+    fourd_exec(cnx, "ROLLBACK");
+    result = fourd_query(cnx, "SELECT * FROM lib4d_sql_rows");
+    if (result == NULL)
+        CHECK(fourd_errno64(cnx) == 1220, "failed to load record");
+    else
+        printf("4D did not trip over the record that was rolled back\n");
+    fourd_free_result(result);
+    result = fourd_query(cnx, "SELECT ID FROM Customers WHERE ID=1");
+    REQUIRE(result != NULL, "connection is usable after a failed record");
+    CHECK(fourd_next_row(result) == 1, "row after a failed record");
+    fourd_free_result(result);
+}
+
+/* Never let one of several statements fail: that crashes 4D 21.2. */
+static void test_several_statements(void)
+{
+    FOURD *cnx = connect_to_4d(2);
+    FOURD_RESULT *result;
+    int i;
+
+    fourd_exec(cnx, "DROP TABLE IF EXISTS lib4d_sql_rows");
+    REQUIRE(fourd_exec(cnx, "CREATE TABLE lib4d_sql_rows (id INT32)") ==
+                FOURD_OK,
+            "create table");
+    for (i = 1; i <= 5; i++)
+        REQUIRE(fourd_exec(cnx, "INSERT INTO lib4d_sql_rows (id) VALUES (7)") ==
+                    FOURD_OK,
+                "insert");
+    result = fourd_query(cnx, "SELECT ID FROM Customers WHERE ID=1; "
+                              "SELECT id, id+1 FROM lib4d_sql_rows");
+    REQUIRE(result != NULL, "two result sets");
+    CHECK(fourd_num_columns(result) == 2 && fourd_num_rows(result) == 5,
+          "the last statement is described");
+    for (i = 0; i < 5; i++)
+        CHECK(fourd_next_row(result) == 1 &&
+                  fourd_field_long(result, 0) != NULL &&
+                  *fourd_field_long(result, 0) == 7,
+              "rows of the last statement");
+    CHECK(fourd_next_row(result) == 0, "end of rows");
+    fourd_free_result(result);
+
+    result = fourd_query(cnx, "SELECT id FROM lib4d_sql_rows; "
+                              "SELECT ID FROM Customers WHERE ID=1");
+    REQUIRE(result != NULL, "fewer rows in the last statement");
+    CHECK(fourd_next_row(result) == 1 && fourd_next_row(result) == 0, "one row");
+    fourd_free_result(result);
+    CHECK(fourd_exec(cnx, "SELECT id FROM lib4d_sql_rows; "
+                          "UPDATE lib4d_sql_rows SET id=8") == FOURD_OK &&
+              fourd_affected_rows(cnx) == 5,
+          "affected rows of the last statement");
+    CHECK(fourd_exec(cnx, "DROP TABLE lib4d_sql_rows") == FOURD_OK,
+          "drop table");
+    fourd_free(cnx);
+}
+
 int main(void)
 {
     const char *value;
@@ -397,6 +465,8 @@ int main(void)
     test_blob_update(cnx);
     test_parameter_types(cnx);
     test_unsupported_binding(cnx);
+    test_failed_record(cnx);
+    test_several_statements();
 
     fourd_free(cnx);
     if (failures != 0) {

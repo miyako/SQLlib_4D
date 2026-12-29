@@ -448,7 +448,7 @@ static char *fourd_b64_encode(const unsigned char *data, size_t len,
             *out_len = 0;
         return NULL;
     }
-    return (char *)base64_encode(data, (int)len, out_len);
+    return (char *)fourd_base64_encode(data, (int)len, out_len);
 }
 
 static unsigned char *fourd_b64_decode(const char *data, size_t len,
@@ -459,18 +459,50 @@ static unsigned char *fourd_b64_decode(const char *data, size_t len,
             *out_len = 0;
         return NULL;
     }
-    return base64_decode((const unsigned char *)data, (int)len, out_len);
+    return fourd_base64_decode((const unsigned char *)data, (int)len, out_len);
 }
 
+/* Return the next word of a space-separated list, or NULL at its end. */
+static const char *fourd_next_word(const char **list, size_t *length)
+{
+    const char *start = *list;
+    const char *end;
+
+    while (*start == ' ' || *start == '\t')
+        start++;
+    end = start;
+    while (*end != '\0' && *end != ' ' && *end != '\t')
+        end++;
+    *list = end;
+    *length = (size_t)(end - start);
+    return end > start ? start : NULL;
+}
+
+/* Return word `index` of a header, or NULL. */
+static const char *fourd_word_at(const char *list, unsigned int index)
+{
+    const char *word;
+    size_t length;
+
+    if (list == NULL)
+        return NULL;
+    do {
+        word = fourd_next_word(&list, &length);
+    } while (word != NULL && index-- > 0);
+    return word;
+}
+
+/* The names of all columns in the reply; `skip` of them belong to earlier
+ * statements. */
 static void fourd_parse_aliases(const char *raw, FOURD_COLUMN *columns,
-                                unsigned int count)
+                                unsigned int skip, unsigned int count)
 {
     const char *p = raw;
     unsigned int i;
 
     if (raw == NULL)
         return;
-    for (i = 0; i < count; i++) {
+    for (i = 0; i < skip + count; i++) {
         const char *start;
         const char *end;
         size_t length;
@@ -492,11 +524,13 @@ static void fourd_parse_aliases(const char *raw, FOURD_COLUMN *columns,
                 p++;
             end = p;
         }
+        if (i < skip)
+            continue;
         length = (size_t)(end - start);
         if (length >= MAX_LENGTH_COLUMN_NAME)
             length = MAX_LENGTH_COLUMN_NAME - 1;
-        memcpy(columns[i].sColumnName, start, length);
-        columns[i].sColumnName[length] = '\0';
+        memcpy(columns[i - skip].sColumnName, start, length);
+        columns[i - skip].sColumnName[length] = '\0';
     }
 }
 
@@ -506,18 +540,14 @@ static int fourd_parse_column_types(const char *raw, FOURD_COLUMN *columns,
     const char *p = raw;
     unsigned int i;
 
+    if (raw == NULL)
+        return 1;
     for (i = 0; i < count; i++) {
-        const char *start;
         char token[64];
         size_t length;
+        const char *start = fourd_next_word(&p, &length);
 
-        while (*p == ' ' || *p == '\t')
-            p++;
-        start = p;
-        while (*p != '\0' && *p != ' ' && *p != '\t')
-            p++;
-        length = (size_t)(p - start);
-        if (length == 0 || length >= sizeof(token))
+        if (start == NULL || length >= sizeof(token))
             return 1;
         memcpy(token, start, length);
         token[length] = '\0';
@@ -527,6 +557,92 @@ static int fourd_parse_column_types(const char *raw, FOURD_COLUMN *columns,
         snprintf(columns[i].sType, sizeof(columns[i].sType), "%s", token);
     }
     return 0;
+}
+
+/*
+ * Work out which part of the reply to a query describes its rows.
+ *
+ * A query may hold several statements.  4D runs them all, and its reply has
+ * one header that lists the types, column counts and row counts of all of
+ * them, but only the rows of the last one follow.  Sets *skip and *count to
+ * the columns of earlier statements and of the last one.
+ */
+static int fourd_parse_result_shape(FOURD_INTERNAL *impl, FOURD_RESULT *res,
+                                    const char *headers, unsigned int *skip,
+                                    unsigned int *count)
+{
+    char *commands = fourd_header_dup(headers, "Command-Count", NULL);
+    char *types = fourd_header_dup(headers, "Result-Type", NULL);
+    char *columns = fourd_header_dup(headers, "Column-Count", NULL);
+    char *rows = fourd_header_dup(headers, "Row-Count", NULL);
+    char *updateable = fourd_header_dup(headers, "Column-Updateability", NULL);
+    unsigned long total = commands != NULL ? strtoul(commands, NULL, 10) : 1;
+    unsigned int last;
+    unsigned int i;
+    unsigned long before = 0;
+    const char *type;
+    const char *row_count;
+    const char *own = NULL;
+    const char *p;
+    size_t length;
+    int status = 1;
+
+    *skip = 0;
+    *count = 0;
+    if (total == 0)
+        total = 1;
+    if (total > FOURD_MAX_COLUMNS)
+        goto done;
+    last = (unsigned int)total - 1;
+    impl->command_count = (unsigned int)total;
+
+    type = fourd_word_at(types, last);
+    row_count = fourd_word_at(rows, last);
+    p = columns;
+    for (i = 0; p != NULL && i <= last; i++) {
+        own = fourd_next_word(&p, &length);
+        if (own == NULL)
+            break;
+        if (i < last)
+            before += strtoul(own, NULL, 10);
+        if (before > FOURD_MAX_COLUMNS)
+            goto done;
+    }
+    if (last > 0 && (type == NULL || row_count == NULL || own == NULL))
+        goto done;
+    if (own != NULL) {
+        unsigned long own_count = strtoul(own, NULL, 10);
+
+        if (own_count > FOURD_MAX_COLUMNS)
+            goto done;
+        *count = (unsigned int)own_count;
+    }
+    *skip = (unsigned int)before;
+
+    if (type != NULL)
+        res->resultType = resultTypeFromString(type);
+    if (row_count != NULL)
+        res->row_count = (unsigned int)strtoul(row_count, NULL, 10);
+    if (updateable != NULL) {
+        unsigned int words = 0;
+        unsigned int first;
+
+        /* Only the columns of result sets are listed. */
+        for (p = updateable; fourd_next_word(&p, &length) != NULL;)
+            words++;
+        first = last > 0 && words > *count ? words - *count : 0;
+        p = fourd_word_at(updateable, first);
+        res->updateability = p != NULL && strchr(p, 'Y') != NULL;
+    }
+    status = 0;
+
+done:
+    free(commands);
+    free(types);
+    free(columns);
+    free(rows);
+    free(updateable);
+    return status;
 }
 
 static int fourd_status_line_ok(const char *line)
@@ -551,10 +667,13 @@ int fourd_protocol_read_header(FOURD *cnx, FOURD_RESULT *res)
     FOURD_BUF line;
     char *status_line = NULL;
     int ok = -1;
+    FOURD_INTERNAL *impl = fourd_internal(cnx);
 
-    if (cnx == NULL || res == NULL)
+    if (cnx == NULL || res == NULL || impl == NULL)
         return FOURD_ERROR;
 
+    impl->out_of_step = 1;
+    impl->command_count = 1;
     res->status = FOURD_OK;
     res->error_code = 0;
     res->error_string[0] = '\0';
@@ -639,6 +758,7 @@ int fourd_protocol_read_header(FOURD *cnx, FOURD_RESULT *res)
                                    ? description
                                    : "4D SQL server returned an error");
         fourd_set_error(cnx, res->error_code, res->error_string);
+        impl->out_of_step = 0;
         free(description);
         free(status_line);
         fourd_buf_free(&headers);
@@ -648,102 +768,94 @@ int fourd_protocol_read_header(FOURD *cnx, FOURD_RESULT *res)
     {
         char value[256];
 
-        if (fourd_get_header(headers.data, "Result-Type", value,
-                             sizeof(value)))
-            res->resultType = resultTypeFromString(value);
         if (fourd_get_header(headers.data, "Statement-ID", value,
                              sizeof(value)))
             res->id_statement = atoi(value);
         if (fourd_get_header(headers.data, "Command-Index", value,
                              sizeof(value)))
             res->id_commande = atoi(value);
-        if (fourd_get_header(headers.data, "Row-Count", value, sizeof(value)))
-            res->row_count = (unsigned int)strtoul(value, NULL, 10);
         if (fourd_get_header(headers.data, "Row-Count-Sent", value,
                              sizeof(value)))
             res->row_count_sent = (unsigned int)strtoul(value, NULL, 10);
-        if (fourd_get_header(headers.data, "Column-Updateability", value,
-                             sizeof(value)))
-            res->updateability = strchr(value, 'Y') != NULL;
     }
 
     {
-        char value[256];
+        unsigned int skip;
+        unsigned int count;
 
-        if (fourd_get_header(headers.data, "Column-Count", value,
-                             sizeof(value))) {
-            unsigned long count = strtoul(value, NULL, 10);
+        if (fourd_parse_result_shape(impl, res, headers.data, &skip,
+                                     &count) != 0) {
+            fourd_result_set_error(res, -1,
+                                   "cannot make sense of the reply header; "
+                                   "the connection was closed");
+            free(status_line);
+            fourd_buf_free(&headers);
+            /* The length of what follows is unknown. */
+            fourd_socket_disconnect(cnx);
+            fourd_set_error(cnx, res->error_code, res->error_string);
+            return FOURD_ERROR;
+        }
+        if (count > 0) {
             char *types =
                 fourd_header_dup(headers.data, "Column-Types", NULL);
+            FOURD_COLUMN *columns;
+            char *aliases;
 
-            if (count > FOURD_MAX_COLUMNS) {
-                fourd_result_set_error(res, -1, "too many columns");
-                fourd_set_error(cnx, res->error_code, res->error_string);
-                free(types);
+            if (types == NULL) {
+                fourd_result_set_error(res, -1,
+                                       "response has no column types");
+                fourd_set_error(cnx, res->error_code,
+                                res->error_string);
                 free(status_line);
                 fourd_buf_free(&headers);
                 return FOURD_ERROR;
             }
-            if (count > 0) {
-                FOURD_COLUMN *columns;
-                char *aliases;
-
-                if (types == NULL) {
-                    fourd_result_set_error(res, -1,
-                                           "response has no column types");
-                    fourd_set_error(cnx, res->error_code,
-                                    res->error_string);
-                    free(status_line);
-                    fourd_buf_free(&headers);
-                    return FOURD_ERROR;
-                }
-                columns = (FOURD_COLUMN *)calloc(count, sizeof(FOURD_COLUMN));
-                if (columns == NULL ||
-                    fourd_parse_column_types(types, columns,
-                                             (unsigned int)count) != 0) {
-                    free(columns);
-                    free(types);
-                    fourd_result_set_error(res, -1,
-                                           "invalid column type list");
-                    fourd_set_error(cnx, res->error_code,
-                                    res->error_string);
-                    free(status_line);
-                    fourd_buf_free(&headers);
-                    return FOURD_ERROR;
-                }
-
-                aliases = fourd_header_dup(
-                    headers.data, "Column-Aliases-Base64", NULL);
-                if (aliases != NULL) {
-                    int length = 0;
-                    unsigned char *decoded =
-                        fourd_b64_decode(aliases, strlen(aliases), &length);
-
-                    free(aliases);
-                    if (decoded != NULL) {
-                        decoded[length] = '\0';
-                        fourd_parse_aliases((char *)decoded, columns,
-                                            (unsigned int)count);
-                        free(decoded);
-                    }
-                } else {
-                    aliases =
-                        fourd_header_dup(headers.data, "Column-Aliases", NULL);
-                    if (aliases != NULL) {
-                        fourd_parse_aliases(aliases, columns,
-                                            (unsigned int)count);
-                        free(aliases);
-                    }
-                }
-
-                fourd_result_clear_columns(res);
-                res->row_type.Column = columns;
-                res->row_type.nbColumn = (unsigned int)count;
+            columns = (FOURD_COLUMN *)calloc(count, sizeof(FOURD_COLUMN));
+            if (columns == NULL ||
+                fourd_parse_column_types(fourd_word_at(types, skip),
+                                         columns, count) != 0) {
+                free(columns);
+                free(types);
+                fourd_result_set_error(res, -1,
+                                       "invalid column type list");
+                fourd_set_error(cnx, res->error_code,
+                                res->error_string);
+                free(status_line);
+                fourd_buf_free(&headers);
+                return FOURD_ERROR;
             }
+
+            aliases = fourd_header_dup(
+                headers.data, "Column-Aliases-Base64", NULL);
+            if (aliases != NULL) {
+                int length = 0;
+                unsigned char *decoded =
+                    fourd_b64_decode(aliases, strlen(aliases), &length);
+
+                free(aliases);
+                if (decoded != NULL) {
+                    decoded[length] = '\0';
+                    fourd_parse_aliases((char *)decoded, columns, skip,
+                                        count);
+                    free(decoded);
+                }
+            } else {
+                aliases =
+                    fourd_header_dup(headers.data, "Column-Aliases", NULL);
+                if (aliases != NULL) {
+                    fourd_parse_aliases(aliases, columns, skip, count);
+                    free(aliases);
+                }
+            }
+
+            fourd_result_clear_columns(res);
+            res->row_type.Column = columns;
+            res->row_type.nbColumn = count;
             free(types);
         }
     }
 
+    impl->out_of_step = 0;
     free(status_line);
     fourd_buf_free(&headers);
     return FOURD_OK;
@@ -997,6 +1109,33 @@ static void fourd_free_element_array(const FOURD_ROW_TYPE *row_type,
     free(elmt);
 }
 
+/*
+ * 0xFF in place of a row or cell means that the server could not go on.  An
+ * error code follows and ends the reply, whatever the number of rows that the
+ * header promised, so the connection stays usable.
+ */
+#define FOURD_STATUS_ABORTED 0xFF
+
+static int fourd_parse_aborted(FOURD *cnx, FOURD_RESULT *res, unsigned int row)
+{
+    unsigned char code[4];
+    int error;
+
+    if (fourd_io_read_exact(cnx, code, sizeof(code)) != FOURD_OK) {
+        fourd_result_set_error(res, cnx->error_code, cnx->error_string);
+        return FOURD_ERROR;
+    }
+    fourd_internal(cnx)->out_of_step = 0;
+    error = (int)(int32_t)fourd_get_u32(code);
+    fourd_result_set_errorf(res, error != 0 ? error : -1,
+                            "4D SQL server failed to send row %u%s",
+                            res->first_row + row + 1,
+                            error == 1220 ? ": failed to load record" : "");
+    return FOURD_ERROR;
+}
+
+/* Reads the rows that follow a header.  Leaves the connection marked as out of
+ * step if it fails in any way but the server's own. */
 static int fourd_parse_rows(FOURD *cnx, FOURD_RESULT *res,
                             const FOURD_ROW_TYPE *row_type)
 {
@@ -1051,6 +1190,9 @@ static int fourd_parse_rows(FOURD *cnx, FOURD_RESULT *res,
                 fourd_result_set_error(res, -1,
                                        "server reported an error for a row");
                 goto fail;
+            } else if (status == FOURD_STATUS_ABORTED) {
+                (void)fourd_parse_aborted(cnx, res, row);
+                goto fail;
             } else if (status != '0') {
                 fourd_result_set_errorf(res, -1,
                                         "unexpected row status 0x%02x",
@@ -1092,6 +1234,9 @@ static int fourd_parse_rows(FOURD *cnx, FOURD_RESULT *res,
                     "server reported an error for cell (row %u, column %u)",
                     row + 1, col + 1);
                 goto fail;
+            } else if (status == FOURD_STATUS_ABORTED) {
+                (void)fourd_parse_aborted(cnx, res, row);
+                goto fail;
             } else {
                 fourd_result_set_errorf(res, -1,
                                         "unexpected cell status 0x%02x",
@@ -1115,6 +1260,14 @@ static int fourd_parse_update_count(FOURD *cnx, FOURD_RESULT *res)
     unsigned int i;
     FOURD_LONG8 total = 0;
     unsigned char b[8];
+    /* After several statements, the count of the last one is repeated for
+     * every row of the first one, or missing if that has none. */
+    int several = fourd_internal(cnx)->command_count > 1;
+
+    if (several && res->row_count_sent == 0) {
+        cnx->updated_row = -1;
+        return FOURD_OK;
+    }
 
     if (count > 1000000) {
         fourd_result_set_error(res, -1, "too many update-count rows");
@@ -1125,7 +1278,7 @@ static int fourd_parse_update_count(FOURD *cnx, FOURD_RESULT *res)
             fourd_result_set_error(res, cnx->error_code, cnx->error_string);
             return FOURD_ERROR;
         }
-        total += (FOURD_LONG8)fourd_get_u64(b);
+        total = (several ? 0 : total) + (FOURD_LONG8)fourd_get_u64(b);
     }
     cnx->updated_row = total;
     return FOURD_OK;
@@ -1189,6 +1342,11 @@ int fourd_protocol_login(FOURD *cnx, const char *user, const char *password,
     free(user_b64);
     free(password_b64);
 
+    /* Whatever accepted the connection may not be a 4D SQL server. */
+    fourd_socket_set_timeouts(
+        cnx, fourd_internal(cnx)->options.connect_timeout_ms != 0
+                 ? fourd_internal(cnx)->options.connect_timeout_ms
+                 : FOURD_DEFAULT_CONNECT_TIMEOUT_MS);
     if (fourd_io_write(cnx, request.data, request.len) != FOURD_OK) {
         fourd_buf_free(&request);
         return FOURD_ERROR;
@@ -1201,6 +1359,8 @@ int fourd_protocol_login(FOURD *cnx, const char *user, const char *password,
     fourd_result_clear_columns(&result);
     if (status != FOURD_OK)
         return FOURD_ERROR;
+    /* A query may take as long as it needs. */
+    fourd_socket_set_timeouts(cnx, 0);
     cnx->status = FOURD_OK;
     cnx->error_code = 0;
     cnx->error_string[0] = '\0';
@@ -1244,9 +1404,11 @@ int fourd_protocol_query(FOURD *cnx, const char *query, unsigned int nbParam,
     unsigned int i;
     unsigned int page;
     int length = 0;
+    int excess;
     int status;
 
-    if (cnx == NULL || query == NULL || result == NULL)
+    if (cnx == NULL || fourd_internal(cnx) == NULL || query == NULL ||
+        result == NULL)
         return FOURD_ERROR;
     query_b64 =
         fourd_b64_encode((const unsigned char *)query, strlen(query), &length);
@@ -1334,9 +1496,16 @@ int fourd_protocol_query(FOURD *cnx, const char *query, unsigned int nbParam,
     }
     fourd_buf_free(&request);
 
-    if (fourd_protocol_read_header(cnx, result) != FOURD_OK)
+    if (fourd_protocol_read_header(cnx, result) != FOURD_OK) {
+        /* These refuse the request before its parameters are read; the server
+         * takes them for the next request. */
+        if (nbParam > 0 && result->error_code >= 3000 &&
+            result->error_code <= 3014)
+            fourd_internal(cnx)->out_of_step = 1;
         return FOURD_ERROR;
+    }
 
+    fourd_internal(cnx)->out_of_step = 1;
     result->cnx = cnx;
     result->first_row = 0;
     result->numRow = -1;
@@ -1346,16 +1515,39 @@ int fourd_protocol_query(FOURD *cnx, const char *query, unsigned int nbParam,
         result->elmt = NULL;
         cnx->updated_row = 0;
         status = fourd_parse_update_count(cnx, result);
-        return status;
+        break;
     case RESULT_SET:
         cnx->updated_row = -1;
-        return fourd_parse_rows(cnx, result, &result->row_type);
+        /* After several statements, the number of rows sent is that of the
+         * first one.  If the last one has fewer, an end marker follows. */
+        excess = fourd_internal(cnx)->command_count > 1 &&
+                 result->row_count_sent > result->row_count;
+        if (excess)
+            result->row_count_sent = result->row_count;
+        status = fourd_parse_rows(cnx, result, &result->row_type);
+        if (status == FOURD_OK && excess) {
+            unsigned char marker[5];
+
+            status = fourd_io_read_exact(cnx, marker, sizeof(marker));
+            if (status != FOURD_OK) {
+                fourd_result_set_error(result, cnx->error_code,
+                                       cnx->error_string);
+            } else if (marker[0] != FOURD_STATUS_ABORTED) {
+                fourd_result_set_error(result, -1,
+                                       "unexpected data after the last row");
+                status = FOURD_ERROR;
+            }
+        }
+        break;
     default:
         fourd_result_set_error(result, -1,
                                "unsupported result type in response");
         fourd_set_error(cnx, -1, "unsupported result type in response");
         return FOURD_ERROR;
     }
+    if (status == FOURD_OK)
+        fourd_internal(cnx)->out_of_step = 0;
+    return status;
 }
 
 int fourd_protocol_fetch(FOURD *cnx, FOURD_RESULT *result, unsigned int first,
@@ -1397,6 +1589,7 @@ int fourd_protocol_fetch(FOURD *cnx, FOURD_RESULT *result, unsigned int first,
     tmp.cnx = cnx;
     tmp.updateability = result->updateability;
     tmp.row_count = result->row_count;
+    tmp.first_row = first;
     tmp.row_count_sent = last - first + 1;
 
     status = fourd_protocol_read_header(cnx, &tmp);
@@ -1407,6 +1600,7 @@ int fourd_protocol_fetch(FOURD *cnx, FOURD_RESULT *result, unsigned int first,
         return FOURD_ERROR;
     }
 
+    fourd_internal(cnx)->out_of_step = 1;
     row_type = tmp.row_type.nbColumn > 0 ? &tmp.row_type : &result->row_type;
     if (fourd_parse_rows(cnx, &tmp, row_type) != FOURD_OK) {
         fourd_result_set_error(result, tmp.error_code, tmp.error_string);
@@ -1415,6 +1609,7 @@ int fourd_protocol_fetch(FOURD *cnx, FOURD_RESULT *result, unsigned int first,
         return FOURD_ERROR;
     }
 
+    fourd_internal(cnx)->out_of_step = 0;
     old_elmt = result->elmt;
     old_sent = result->row_count_sent;
     old_row_type = result->row_type;
@@ -1469,6 +1664,21 @@ int fourd_protocol_close_statement(FOURD *cnx, int statement_id)
     return status == FOURD_OK ? FOURD_OK : FOURD_ERROR;
 }
 
+void fourd_release_statement(FOURD *cnx, int statement_id)
+{
+    FOURD_INTERNAL *impl = fourd_internal(cnx);
+    FOURD_LONG8 error_code;
+    int status;
+    char error_string[ERROR_STRING_LENGTH];
 
-
-
+    if (impl == NULL || statement_id == 0 || !cnx->connected ||
+        impl->out_of_step || fourd_socket_peer_is_gone(cnx))
+        return;
+    error_code = cnx->error_code;
+    status = cnx->status;
+    memcpy(error_string, cnx->error_string, sizeof(error_string));
+    (void)fourd_protocol_close_statement(cnx, statement_id);
+    cnx->error_code = error_code;
+    cnx->status = status;
+    memcpy(cnx->error_string, error_string, sizeof(error_string));
+}

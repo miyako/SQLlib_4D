@@ -191,23 +191,6 @@ void fourd_result_set_errorf(FOURD_RESULT *res, FOURD_LONG8 code,
 /* ------------------------------------------------------------------ */
 /* Strings                                                            */
 /* ------------------------------------------------------------------ */
-char *strstrip(char *s)
-{
-    char *end;
-
-    if (s == NULL)
-        return NULL;
-    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
-        s++;
-    end = s + strlen(s);
-    while (end > s &&
-           (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' ||
-            end[-1] == '\n'))
-        end--;
-    *end = '\0';
-    return s;
-}
-
 int fourd_ascii_casecmp(const char *a, const char *b)
 {
     unsigned char ca;
@@ -397,62 +380,3 @@ void fourd_sleep_ms(unsigned int milliseconds)
     }
 #endif
 }
-
-/* ------------------------------------------------------------------ */
-/* Windows CRT shims for Unix builds                                  */
-/* ------------------------------------------------------------------ */
-#ifndef WIN32
-void ZeroMemory(void *s, size_t n)
-{
-    memset(s, 0, n);
-}
-
-int sprintf_s(char *buff, int size, const char *format, ...)
-{
-    va_list ap;
-    int result;
-
-    if (buff == NULL || size <= 0)
-        return -1;
-    va_start(ap, format);
-    result = vsnprintf(buff, (size_t)size, format, ap);
-    va_end(ap);
-    if (result < 0 || result >= size)
-        buff[size - 1] = '\0';
-    return result;
-}
-
-int _snprintf_s(char *buff, int size, int count, const char *format, ...)
-{
-    va_list ap;
-    int result;
-    int limit;
-
-    if (buff == NULL || size <= 0)
-        return -1;
-    limit = count < size ? count : size;
-    if (limit < 1)
-        return -1;
-    va_start(ap, format);
-    result = vsnprintf(buff, (size_t)limit, format, ap);
-    va_end(ap);
-    if (result < 0 || result >= limit)
-        buff[limit - 1] = '\0';
-    return result;
-}
-
-int _snprintf(char *buff, int size, const char *format, ...)
-{
-    va_list ap;
-    int result;
-
-    if (buff == NULL || size <= 0)
-        return -1;
-    va_start(ap, format);
-    result = vsnprintf(buff, (size_t)size, format, ap);
-    va_end(ap);
-    if (result < 0 || result >= size)
-        buff[size - 1] = '\0';
-    return result;
-}
-#endif

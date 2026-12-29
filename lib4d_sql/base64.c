@@ -55,7 +55,7 @@ static const short base64_reverse_table[256] = {
 
 /* {{{ php_base64_encode */
 //PHPAPI 
-unsigned char *base64_encode(const unsigned char *str, int length, int *ret_length)
+unsigned char *fourd_base64_encode(const unsigned char *str, int length, int *ret_length)
 {
 	const unsigned char *current = str;
 	unsigned char *p;
@@ -136,16 +136,10 @@ void php_base64_init(void)
 */
 /* }}} */
 
-//PHPAPI 
-unsigned char *base64_decode(const unsigned char *str, int length, int *ret_length)
-{
-	return base64_decode_ex(str, length, ret_length, 0);
-}
-
 /* {{{ php_base64_decode */
 /* as above, but backwards. :) */
 //PHPAPI 
-unsigned char *base64_decode_ex(const unsigned char *str, int length, int *ret_length, int strict)
+static unsigned char *fourd_base64_decode_ex(const unsigned char *str, int length, int *ret_length, int strict)
 {
 	const unsigned char *current = str;
 	int ch, i = 0, j = 0, k;
@@ -205,6 +199,12 @@ unsigned char *base64_decode_ex(const unsigned char *str, int length, int *ret_l
 	return result;
 }
 /* }}} */
+
+//PHPAPI 
+unsigned char *fourd_base64_decode(const unsigned char *str, int length, int *ret_length)
+{
+	return fourd_base64_decode_ex(str, length, ret_length, 0);
+}
 
 
 /*

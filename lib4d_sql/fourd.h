@@ -60,8 +60,8 @@ extern "C" {
 
 #define FOURD_VERSION_MAJOR 2
 #define FOURD_VERSION_MINOR 0
-#define FOURD_VERSION_PATCH 0
-#define FOURD_VERSION_STRING "2.0.0"
+#define FOURD_VERSION_PATCH 1
+#define FOURD_VERSION_STRING "2.0.1"
 
 /* Default TCP port of the 4D SQL server.  It is configurable in 4D. */
 #define FOURD_DEFAULT_PORT 19812
@@ -73,7 +73,7 @@ extern "C" {
 #define BUFFER_LENGTH 131072
 #define ERROR_STRING_LENGTH 2048
 #define MAX_HEADER_SIZE 2048
-#define DEFAULT_IMAGE_TYPE "jpg"
+#define DEFAULT_IMAGE_TYPE "" /* pictures come as they are stored */
 #define MAX_LENGTH_COLUMN_NAME 255
 
 #define FOURD_OK 0
