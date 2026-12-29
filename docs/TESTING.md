@@ -19,7 +19,8 @@ state initialisation.
 
 The `protocol` test runs the client against a small server inside the test, which
 plays back what 4D sends. It covers failing rows, closing of statements, queries
-with several statements, timeouts and TLS verification.
+with several statements, timeouts, refused connections, connecting with more than
+1024 open files, and TLS verification.
 `build/fourd_test_protocol several_statements` runs a single test. The `symbols`
 test checks with `nm` that the libraries define no global names but their own.
 A new public function has to be added to `lib4d_sql/exports.txt`.

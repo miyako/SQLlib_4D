@@ -11,7 +11,10 @@
 #  include <windows.h>
 typedef HANDLE THREAD;
 #else
+#  include <fcntl.h>
 #  include <pthread.h>
+#  include <sys/resource.h>
+#  include <sys/select.h>
 typedef pthread_t THREAD;
 #endif
 
@@ -455,6 +458,66 @@ static void test_free_after_connection_loss(void)
           "nothing is sent while out of step");
 }
 
+/* Nobody listens: this is reported at once, not after the time limit. */
+static void test_refused_connection(void)
+{
+    FOURD *cnx = fourd_init();
+    FOURD_OPTIONS options;
+    struct sockaddr_in address;
+    socklen_t size = sizeof(address);
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
+    time_t start;
+
+    REQUIRE(cnx != NULL && fd != INVALID_SOCKET, "init");
+    /* Bound but not listening, so that nobody else can take the port. */
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(bind(fd, (struct sockaddr *)&address, size) == 0 &&
+                getsockname(fd, (struct sockaddr *)&address, &size) == 0,
+            "bind");
+    fourd_options_init(&options);
+    options.connect_timeout_ms = 30000;
+    start = time(NULL);
+    CHECK(fourd_connect_ex(cnx, "127.0.0.1", "u", "p", NULL,
+                           ntohs(address.sin_port), &options) == FOURD_ERROR,
+          "a refused connection is an error");
+    CHECK(time(NULL) - start < 15, "and is reported at once");
+    CHECK(strstr(fourd_error(cnx), "cannot connect") != NULL,
+          "refused connection message");
+    fourd_free(cnx);
+    closesocket(fd);
+}
+
+#if !defined(_WIN32)
+/* A descriptor of FD_SETSIZE or more does not fit into an fd_set. */
+static void test_many_open_files(void)
+{
+    static int files[FD_SETSIZE + 1];
+    static SERVER server;
+    struct rlimit limit;
+    int count = 0;
+    FOURD *cnx;
+
+    REQUIRE(getrlimit(RLIMIT_NOFILE, &limit) == 0, "getrlimit");
+    if (limit.rlim_cur < FD_SETSIZE + 64) {
+        limit.rlim_cur = FD_SETSIZE + 64;
+        REQUIRE(setrlimit(RLIMIT_NOFILE, &limit) == 0, "setrlimit");
+    }
+    do {
+        files[count] = open("/dev/null", O_RDONLY);
+        REQUIRE(files[count] >= 0, "open");
+    } while (files[count++] < FD_SETSIZE);
+
+    cnx = open_plain(&server, NULL, 0);
+    CHECK(cnx->socket > FD_SETSIZE, "the socket has a large descriptor");
+    fourd_free(cnx);
+    server_stop(&server);
+    while (count > 0)
+        close(files[--count]);
+}
+#endif
+
 static void test_login_timeout(void)
 {
     static const REPLY slow[] = {LATE_REPLY_OF(ONE_ROW("51"), 700),
@@ -802,6 +865,10 @@ static const struct {
     {"statements_are_closed", test_statements_are_closed},
     {"results_outlive_the_connection", test_results_outlive_the_connection},
     {"free_after_connection_loss", test_free_after_connection_loss},
+    {"refused_connection", test_refused_connection},
+#if !defined(_WIN32)
+    {"many_open_files", test_many_open_files},
+#endif
     {"login_timeout", test_login_timeout},
     {"options_are_copied", test_options_are_copied},
     {"several_statements", test_several_statements},
