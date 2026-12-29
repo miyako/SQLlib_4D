@@ -321,10 +321,13 @@ static int fourd_tls_set_name(SSL *ssl, const char *name, int verify)
 static void fourd_tls_error_message(SSL *ssl, int result, char *buffer,
                                     size_t size)
 {
+    int code = FOURD_SOCKET_ERROR_FN(); /* before anything can change it */
     int reason = SSL_get_error(ssl, result);
 
-    /* The socket is a blocking one: it only gives up after a timeout. */
-    if (reason == SSL_ERROR_WANT_READ || reason == SSL_ERROR_WANT_WRITE)
+    /* The socket is a blocking one: it only gives up after a timeout.  OpenSSL
+     * does not know the error that Windows has for that. */
+    if (reason == SSL_ERROR_WANT_READ || reason == SSL_ERROR_WANT_WRITE ||
+        (reason == SSL_ERROR_SYSCALL && result < 0 && FOURD_TIMED_OUT(code)))
         snprintf(buffer, size, "timed out waiting for the server");
     else
         ERR_error_string_n(ERR_get_error(), buffer, size);
